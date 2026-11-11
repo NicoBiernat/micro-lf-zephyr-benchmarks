@@ -87,6 +87,40 @@ if [[ $FEDERATED = "false" ]]; then
 else
     echo "Building as FEDERATED"
     mkdir -p bin/${LF_MAIN}
+fi
+
+if [[ $FEDERATED = "true" && -z "${LF_PER_FEDERATE_BUILD}" ]]; then
+    # Shared build: configure and build the Zephyr kernel and the reactor-uc runtime once, then only
+    # rebuild the generated code of each federate (copied into federate_src/) and re-link.
+    # Requires all federates to share Kconfig, devicetree and compile definitions.
+    # Set LF_PER_FEDERATE_BUILD=1 to build every federate in its own build directory instead.
+    SHARED_BUILD_DIR=$BUILD_DIR/_shared
+    FED_SRC_DIR=$SHARED_BUILD_DIR/federate_src
+    mkdir -p $FED_SRC_DIR
+    FEDERATES=$(ls src-gen/${LF_MAIN})
+    FIRST_FED=$(echo "$FEDERATES" | head -n1)
+    CONFIGURED="false"
+    for fed in $FEDERATES; do
+        echo "Building ${LF_MAIN}_$fed (shared build)..."
+        # Copy only changed files (by content) and remove files of the previous federate. Without
+        # -t, copied files get a new modification time, so the build system recompiles them.
+        rsync -r --checksum --delete \
+            --exclude reactor-uc --exclude lf_main.c --exclude Include.cmake \
+            --exclude CMakeLists.txt --exclude Makefile --exclude federate.json \
+            src-gen/${LF_MAIN}/${fed}/ $FED_SRC_DIR/
+        if [[ $CONFIGURED = "false" ]]; then
+            time cmake -B $SHARED_BUILD_DIR -G Ninja -DLF_MAIN=${LF_MAIN} -DFEDERATE=${FIRST_FED} \
+                -DLF_SHARED_FEDERATE_BUILD=ON -DNO_LFC=true
+            CONFIGURED="true"
+        fi
+        time cmake --build $SHARED_BUILD_DIR -j $(nproc)
+        ID=$(jq -r .default_interface.ip_address src-gen/${LF_MAIN}/${fed}/federate.json | awk -F. '{print $NF}')
+        FED_BIN_PATH="bin/${LF_MAIN}/${ID}.bin"
+        cp $SHARED_BUILD_DIR/zephyr/zephyr.bin ${FED_BIN_PATH}
+        cp $SHARED_BUILD_DIR/zephyr/zephyr.elf bin/${LF_MAIN}/${ID}.elf
+        echo "Successfully built ${LF_MAIN}_${fed} with ID ${ID} as ${FED_BIN_PATH}, size: $(du -Ab ${FED_BIN_PATH} | awk '{print $1}') bytes"
+    done
+elif [[ $FEDERATED = "true" ]]; then
     for fed in $(ls src-gen/${LF_MAIN}); do
         echo "Building ${LF_MAIN}_$fed..."
         FED_BUILD_DIR=$BUILD_DIR/${fed}
