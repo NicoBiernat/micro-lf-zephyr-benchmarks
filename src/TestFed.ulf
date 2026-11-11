@@ -1,0 +1,79 @@
+preamble {=
+    // #include <zephyr/kernel.h>
+    // #include <zephyr/drivers/gpio.h>
+    // #include <assert.h>
+    // #define LED0_NODE DT_ALIAS(led0)
+    // static const struct gpio_dt_spec led = GPIO_DT_SPEC_GET(LED0_NODE, gpios);
+    #include "benchmark.h"
+=}
+
+reactor Source {
+    output out: int;
+
+    state counter: int = 0;
+
+    timer t(0, 1 sec);
+
+    state phy_start: instant_t
+
+    reaction(startup) {=
+        // assert(device_is_ready(led.port));
+        // gpio_pin_configure_dt(&led, GPIO_OUTPUT_ACTIVE);
+        instant_t phy = env->get_physical_time(env);
+        printf("Hello this is Source starting at physical time %llu!\n", phy);
+        self->phy_start = phy;
+    =}
+
+    reaction(t) -> out {=
+        self->counter++;
+
+        lf_set(out, self->counter);
+        instant_t log = env->get_logical_time(env);
+        instant_t phy = env->get_physical_time(env);
+        printf("Source sending out value: %d at physical time %llu and logical time %llu\n", self->counter, phy, log);
+        if (!new_measurement(log, phy, self->phy_start)) {
+            printf("Source: measurements array full!\n");
+        }
+        // gpio_pin_toggle_dt(&led);
+    =}
+}
+
+reactor Sink {
+    input in: int;
+
+    state phy_start: instant_t
+
+    reaction(startup) {=
+        // assert(device_is_ready(led.port));
+        // gpio_pin_configure_dt(&led, GPIO_OUTPUT_ACTIVE);
+        instant_t phy = env->get_physical_time(env);
+        printf("Hello this is Sink starting at physical time %llu!\n", phy);
+        self->phy_start = phy;
+    =}
+
+    reaction(in) {=
+        instant_t log = env->get_logical_time(env);
+        instant_t phy = env->get_physical_time(env);
+        printf("Sink received value: %d at physical time %llu and logical time %llu\n", in->value, phy, log);
+        if (!new_measurement(log, phy, self->phy_start)) {
+            printf("Sink: measurements array full!\n");
+        }
+        // gpio_pin_toggle_dt(&led);
+    =}
+}
+
+// @platform_zephyr()
+@logging("debug")
+@timeout(30s)
+federated reactor {
+//   @interface_tcp(name="if1", address="192.168.1.1")
+  @interface_coap(name="coap0", address="192.168.1.1")
+  srcFed = new Source();
+  
+//   @interface_tcp(name="if1", address="192.168.1.2")
+  @interface_coap(name="coap0", address="192.168.1.2")
+  snkFed = new Sink();
+
+//   @link(left="if1", right="if1", server_side="right", server_port=1042)
+  srcFed.out -> snkFed.in;
+}

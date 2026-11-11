@@ -1,0 +1,67 @@
+/ {
+	chosen {
+		zephyr,console = &uart0;
+		// zephyr,console = &usb_cdc; // for logging over USB
+		zephyr,code-partition = &dfu;
+	};
+};
+
+/* uncomment for logging over USB */
+// &zephyr_udc0 {
+//     usb_cdc: usb_cdc_0 {
+//         compatible = "zephyr,cdc-acm-uart";
+//     };
+// };
+
+/* change to random mac address to avoid collisions */
+&spi0 {
+	clock-frequency = <DT_FREQ_M(8)>;
+	status = "okay";
+	pinctrl-0 = <&spi0_default>;
+	pinctrl-names = "default";
+	cs-gpios = <&gpio0 17 GPIO_ACTIVE_LOW>;
+
+	ethernet: w5500@0 {
+		compatible = "wiznet,w5500";
+		reg = <0x0>;
+		spi-max-frequency = <50000000>;
+		int-gpios = <&gpio0 21 GPIO_ACTIVE_LOW>;
+		reset-gpios = <&gpio0 20 GPIO_ACTIVE_LOW>;
+		// zephyr,random-mac-address; // we set the mac address manually in lf_main.c
+		status = "okay";
+	};
+};
+
+/* Delete partitions when using linc-boot bootloader */
+/delete-node/ &second_stage_bootloader;
+/delete-node/ &code_partition;
+
+&flash0 {
+	/* 2MB of flash */
+	reg = <0x10000000 DT_SIZE_M(2)>;
+
+	partitions {
+		compatible = "fixed-partitions";
+		#address-cells = <1>;
+		#size-cells = <1>;
+		/*
+		 * Usable flash. Starts at 0x10021000, after the bootloader.
+		 * When running directly from DFU, the address is 0x10110000
+		 * The partition size is 956KiB (we use 1KiB less to ensure enough space for nonce+signature)
+		 */
+		active: partition@21000 {
+			label = "active";
+			// compatible = "zephyr,mapped-partition";
+			reg = <0x21000 DT_SIZE_K(955)>;
+			read-only;
+		};
+
+		dfu: partition@110000 {
+			label = "dfu";
+			// compatible = "zephyr,mapped-partition";
+			reg = <0x110000 DT_SIZE_K(955)>;
+			read-only;
+		};
+
+	};
+};

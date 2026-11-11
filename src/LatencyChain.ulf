@@ -1,0 +1,94 @@
+preamble {=
+    #include "benchmark.h"
+=}
+
+// TODO: look at ThreadRing and maybe implement LatencyChain like that or add ThreadRing separately
+
+@timeout(120s) // TODO: change
+@platform("zephyr")
+federated reactor {
+    @maxwait(0) // do not wait for an input
+    @interface_tcp(name="if1", address="192.168.1.32")
+    srcdst = new SourceAndDestination(delay = 100ms, n_fwds = 1) // SET N HERE AND DOWN THERE
+    
+    @interface_tcp(name="if1", address="192.168.1.33")
+    fwds = new[1] Forwarder() // SET N HERE AND UP THERE
+    
+    // daisy-chain setup:
+    srcdst.out, fwds.out -> fwds.in, srcdst.in after 0 // after 0 prevents stp violations
+}
+
+reactor Forwarder(bank_index: int = 0) {
+    input in: instant_t
+    output out: instant_t
+
+    reaction(startup) {=
+        printf("Forwarder #%d startup\n", self->bank_index);
+    =}
+
+    reaction(in) -> out {=
+        instant_t phy = env->get_physical_time(env);
+        instant_t logic = env->get_logical_time(env);
+        new_measurement(logic, phy, in->value); // latency is up to this forwarder
+        // printf("Forwarder #%d received %llu\n", self->bank_index, in->value);
+        lf_set(out, in->value);
+    =}
+
+    reaction(shutdown) {=
+        printf("Forwarder #%d shutdown\n", self->bank_index);
+    =}
+}
+
+// Source and Destination in one reactor/federate such that it can correctly measure the latency
+// (otherwise the physical clocks of source and destination might differ)
+reactor SourceAndDestination(delay: time = 100ms, n_fwds: size_t = 1) {
+    logical action next;
+
+    output out: instant_t
+    input in: instant_t
+    
+    reaction(startup) -> next {=
+        printf("LatencyChain: Startup with %d forwarders and delay: %llu\n", self->n_fwds, self->delay);
+        // printf("Waiting 5s for clock-sync to stabilize...");
+        lf_schedule(next, 0);
+    =}
+    
+    reaction(next) -> out {=
+        instant_t phy = env->get_physical_time(env);
+        // printf("SourceAndDestination sending %llu\n", phy);
+        lf_set(out, phy);
+    =}
+
+    reaction(in) -> next {=
+        instant_t phy = env->get_physical_time(env);
+        instant_t logic = env->get_logical_time(env);
+        // printf("SourceAndDestination received %llu\n", in->value);
+        if (!new_measurement(logic, phy, in->value)) {
+            printf("Benchmark done!\n");
+            env->request_shutdown(env, 0);
+        } else {
+            lf_schedule(next, self->delay);
+        }
+    =}
+
+    reaction(shutdown) {=
+        printf("SourceAndDestination shutdown\n");
+    =}
+}
+
+/*
+Test configurations:
+number of nodes:
+2
+    (15)
+30
+    (45)
+60
+    (75)
+90
+    (105)
+120 (add 2 nodes in lab, we only have 118 working at lighthouse floors 2-13)
+
+delay: should be proportional to the expected latency in order to let logical time catch up with physical latency
+
+*/

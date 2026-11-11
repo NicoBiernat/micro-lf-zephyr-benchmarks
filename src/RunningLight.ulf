@@ -1,0 +1,127 @@
+
+preamble {=
+    // benchmark.h provides: watchdog_feed(), random_byte() and new_measurement()
+    #include "benchmark.h"
+=}
+
+// TODO: look at ThreadRing and maybe implement LatencyChain like that or add ThreadRing separately
+
+@logging("WARN")
+@timeout(60s)
+federated reactor {
+    /*
+    IMPORTANT:
+    The ordering of the reactors and the IP addresses is important!
+    Also, the naming is chosen, such that the ordering is preserved when alphabetically listed.
+    */
+    // @maxwait(0)
+    @interface_tcp(name="if1", address="192.168.1.1")
+    f1_srcdst = new SourceAndDestination(period = 1s, n_fwds = 2) // SET N HERE AND DOWN THERE
+    
+    // @maxwait(0)
+    @interface_tcp(name="if1", address="192.168.1.2")
+    f2_fwds = new[2] LampsForwarder() // SET N HERE AND UP THERE
+    
+    // daisy-chain setup:
+    f1_srcdst.out, f2_fwds.out -> f2_fwds.in, f1_srcdst.in after 0 // 0 delay to break causality cycle
+}
+
+reactor LampsForwarder(bank_index: int = 0, delay: time = 10ms) {
+    preamble{=
+        void lamp_set_color(size_t index, uint64_t color) {
+            // TODO:
+            // send SetColor command via SPI to correct lamp
+        }
+        #define N_FEDERATES 145
+        uint8_t num_lamps[N_FEDERATES] = {0,2,4,3,2,2,2,3,2,2,2,2,2,3,3,3,3,3,3,2,2,4,2,4,3,3,2,3,3,3,4,3,3,4,3,5,0,4,3,3,3,3,2,2,3,3,3,4,3,5,0,2,2,2,2,2,3,4,2,3,3,3,2,2,2,2,2,3,3,2,3,4,3,6,2,2,4,4,2,2,3,3,3,2,2,2,3,3,3,3,2,5,0,3,3,4,3,3,2,3,2,2,3,4,2,3,2,3,3,3,4,4,3,2,3,2,3,2,2,2,2,2,2,3,3,2,3,2,2,3,2,3,3,2,3,3,3,3,3,2,3,4,2,2,3};
+        uint8_t id_to_num_lamps(uint8_t id) {
+            if (id >= N_FEDERATES) {
+                return 0;
+            }
+            return num_lamps[id];
+        }
+    =}
+    input in: uint64_t
+    output out: uint64_t
+    logical action next: uint64_t
+
+    state current_lamp: int = 0
+    state num_lamps: int = 0
+
+    reaction(startup) {=
+        self->num_lamps = id_to_num_lamps(self->bank_index);
+    =}
+
+    reaction(in) -> next {=
+        // set first lamp on
+        self->current_lamp = 0;
+        lamp_set_color(self->current_lamp, in->value);
+        lf_schedule(next, self->delay);
+    =}
+
+    reaction(next) -> next, out {=
+        // turn previous lamp off
+        lamp_set_color(self->current_lamp, 0);
+        // check if we should loop
+        if (self->current_lamp+1 < self->num_lamps) {
+            // we have lamps left, schedule next again
+            lf_schedule(next, self->delay, next->value);
+        } else {
+            // this was the last lamp, schedule last
+            lf_schedule(last, self->delay, next->value);
+        }
+
+        // turn next lamp on
+        self->current_lamp++;
+        lamp_set_color(self->current_lamp, next->value);
+    =}
+
+    reaction(last) -> out {=
+        // turn last lamp off
+        lamp_set_color(self->current_lamp, 0);
+        // send color signal out to next federate
+        lf_set(out);
+    =}
+}
+
+// Source and Destination in one reactor/federate such that it can correctly measure the latency
+// (otherwise the physical clocks of source and destination might differ)
+reactor SourceAndDestination(period: time = 100ms, n_fwds: size_t = 2) {
+    // timer ticker(0, period)
+    logical action next;
+
+    output out: instant_t
+    input in: instant_t
+
+    state count: int = 0
+    
+    reaction(startup) -> next {=
+        LF_WARN(BENCHMARK, "LatencyChain: Startup with %d forwarders", self->n_fwds);
+        lf_schedule(next, 0);
+    =}
+    
+    reaction(next) -> out, next {=
+        if (self->count < N_MEASUREMENTS) {
+            lf_set(out, env->get_physical_time(env));
+            self->count++;
+            lf_schedule(next, self->period);
+        }
+    =}
+
+    reaction(in) {=
+        instant_t phy = env->get_physical_time(env);
+        instant_t log = env->get_logical_time(env);
+        if (!new_measurement(log, phy, in->value)) {
+            // we got all measurements
+            LF_INFO(BENCHMARK, "Benchmark done!");
+
+            LF_INFO(BENCHMARK, "[SourceAndDestination] Lags:");
+            print_measurements(lags, N_MEASUREMENTS);
+            LF_INFO(BENCHMARK, "[SourceAndDestination] Latencies:");
+            print_measurements(latencies, N_MEASUREMENTS);
+            
+            env->request_shutdown(env, 0);
+        }
+        // LF_WARN(BENCHMARK, "[Lag] %lld [Latency] %lld", phy - log, phy - in->value);
+    =}
+}

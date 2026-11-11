@@ -1,0 +1,220 @@
+/**
+ * A benchmark that implements a many-to-many message passing scenario. Several workers are created,
+ * each of which sends a ping message to one other worker. To which worker the ping message is sent
+ * is decided randomly. The worker who receives the ping message replies with a pong. Upon
+ * receiving the pong, the worker sends the next ping message.
+ *
+ * In LF, the challenging aspect about this benchmark is its sparse activity. While each worker is
+ * connected to all other workers, it will only send a message to precisely one of them for each
+ * tag. Since we need to ensure that input ports have a single writer, each worker has to create
+ * multiport inputs, where each port instance corresponds to one potential source of ping or pong
+ * messages. In order to determine from which worker we received a ping or pong message, we need to
+ * iterate over all ports and check `if_present()`. However, this becomes very expensive for a large
+ * number of workers. For 120 workers we send a total of 120 pings and 120 pongs per iteration, but
+ * we need to check up to 14400 ping ports and 14400 pong ports in each iteration. Obviously this
+ * introduces a large overhead.
+ *
+ * In addition to the random selection of a recipient, this implementation of the benchmark allows
+ * for the sequential selection of the recipient and also for every worker to send a ping to every
+ * other worker.
+ *
+ * @author Hannes Klein
+ * @author Felix Wittwer
+ * @author Christian Menard
+ * @author Arthur Deng
+ * @author Nico A. Biernat
+ */
+preamble {=
+    // benchmark.h provides: watchdog_feed(), random_byte() and new_measurement()
+    #include "benchmark.h"
+
+    // Choose how the destination is selected (select one randomly, select one sequentially or send to all)
+    // #define DEST_RAND
+    #define DEST_SEQ
+    // #define DEST_ALL
+=}
+
+@logging("WARN")
+@timeout(60s)
+federated reactor {
+    // @interface_tcp(name="if1", address="192.168.1.13")
+    @interface_coap(name="coap0", address="192.168.1.35")
+    f1_runner = new Runner(n_workers = 2)
+
+    // @interface_tcp(name="if1", address="192.168.1.14")
+    @interface_coap(name="coap0", address="192.168.1.36")
+    f2_workers = new[2] Worker(n_workers = 2, n_messages = 1000)
+
+    // start signal
+    (f1_runner.start)+ -> f2_workers.start
+
+    // finished signal
+    f2_workers.finished -> f1_runner.worker_finished
+
+    // ping fully connected
+    f2_workers.out_ping -> interleaved(f2_workers.in_ping)
+    // pong fully connected
+    f2_workers.out_pong -> interleaved(f2_workers.in_pong)
+}
+
+reactor Worker(bank_index: int = 0, n_workers: size_t = 2, n_messages: size_t = 1000) {
+    input start: void
+
+    input[n_workers] in_ping: instant_t
+    input[n_workers] in_pong: instant_t
+    output[n_workers] out_ping: instant_t
+    output[n_workers] out_pong: instant_t
+
+    output finished: int
+
+    logical action next
+
+    state num_pings: size_t = 0
+    state counter: size_t = 1
+    // for DEST_RAND, DEST_SEQ:
+    state expected_pong: size_t = 0
+    // for DEST_ALL:
+    // state pongs_received: instant_t[{=self->n_workers=}]
+
+    reaction(start) -> next {=
+        lf_schedule(next, 0);
+    =}
+
+    reaction(next) -> out_ping {=
+        // watchdog_feed();
+
+        self->num_pings++;
+        instant_t now = env->get_physical_time(env);
+    #if defined DEST_RAND
+        size_t dest = (size_t) random_byte() % self->n_workers;
+        if (dest == self->bank_index) dest = ((dest+1) % self->n_workers);
+        lf_set(out_ping[dest], now);
+        self->expected_pong = dest;
+    #elif defined DEST_SEQ
+        size_t dest = (size_t) (self->bank_index + self->counter++) % self->n_workers;
+        if (dest == self->bank_index) dest = ((dest+1) % self->n_workers);
+        lf_set(out_ping[dest], now);
+        self->expected_pong = dest;
+    #elif defined DEST_ALL
+        for (size_t i = 0; i < self->n_workers; i++) {
+            if (i == self->bank_index) continue;
+            lf_set(out_ping[i], now);
+            self->pongs_received[i] = 0;
+        }
+    #else
+        #error No destination selection strategy chosen
+    #endif
+    =}
+
+    reaction(in_ping) -> out_pong {=
+        for (size_t i = 0; i < self->n_workers; i++) {
+            if (lf_is_present(in_ping[i])) {
+                lf_set(out_pong[i], in_ping[i]->value);
+            }
+        }
+    =}
+
+    reaction(in_pong) -> next, finished {=
+        instant_t start_time = 0;
+        for (size_t i = 0; i < self->n_workers; i++) {
+            if (lf_is_present(in_pong[i])) {
+            #ifdef DEST_ALL
+                // store all pong responses in array
+                self->pongs_received[i] = in_pong->value;
+            #else
+                if (i != self->expected_pong) {
+                    lf_set(finished, -1); // report error
+                    return;
+                }
+                start_time = in_pong[i]->value;
+                break;
+            #endif
+            }
+        }
+
+    #ifdef DEST_ALL
+        bool all_received = true;
+        for (size_t i = 0; i < self->n_workers; i++) {
+            if (i == self->bank_index) continue; // we didn't send to ourselves
+
+            all_received &= self->pongs_received[i] > 0;
+            // select earliest start time (to get the maximum latency)
+            start_time = self->pongs_received[i] < start_time ? self->pongs_received[i] : start_time;
+        }
+        if (!all_received) {
+            return;
+        }
+    #endif
+
+        instant_t phy = env->get_physical_time(env);
+        instant_t log = env->get_logical_time(env);
+        new_measurement(log, phy, start_time);
+
+        // send next ping
+        if (self->num_pings == self->n_messages) {
+            lf_set(finished, 0);
+        } else {
+            lf_schedule(next, 0);
+        }
+    =}
+}
+
+// Source and Destination in one reactor/federate such that it can correctly measure the latency
+// (otherwise the physical clocks of source and destination might differ)
+reactor Runner(n_workers: size_t = 2) {
+    input[n_workers] worker_finished: int
+    output start: void
+
+    state num_messages: size_t = 0
+    state start_time: instant_t
+
+    // timer keepalive(0, 1s)
+
+    reaction(startup) -> start {=
+        LF_WARN(BENCHMARK, "FullyConnected: Startup with %d workers", self->n_workers);
+        self->start_time = env->get_physical_time(env);
+        lf_set(start);
+    =}
+
+    // reaction(keepalive) {=
+    //     watchdog_feed();
+    // =}
+
+    reaction(worker_finished) {=
+        for (size_t i = 0; i < self->n_workers; i++) {
+            bool present = lf_is_present(worker_finished[i]);
+            if (present) {
+                int code = worker_finished[i]->value;
+                if (code < 0) {
+                    LF_ERR(BENCHMARK, "Worker returned code %d", code);
+                }
+                self->num_messages += 1;
+                if (self->num_messages == self->n_workers) {
+                    // DONE
+                    instant_t now = env->get_physical_time(env);
+                    interval_t duration = now - self->start_time;
+                    LF_WARN(BENCHMARK, "FullyConnected: Finished in %lldns", duration);
+                }
+            }
+        }
+    =}
+}
+
+/*
+code gen (my branch):
+20 workers: 85s (4.3s per federate)
+30 workers: 227s (11.3s per federate)
+
+code gen (v0.1.0):
+10 workers: 14.4s (1.4s per federate)
+20 workers: 76.2s (3.8s per federate)
+30 workers: 474.7s (15.8s per federate)
+
+code gen (with Tassilos optimization):
+10 workers: 16.29s (1.629s per federate)
+20 workers: 74s (3.7s per federate)
+30 workers: 463s (15.5s per federate)
+
+config + compilation:
+  per federate: ~40s
+*/
