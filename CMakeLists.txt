@@ -3,8 +3,6 @@ cmake_minimum_required(VERSION 3.20.0)
 set(PLATFORM "ZEPHYR" CACHE STRING "Platform to target")
 set(BOARD "w5500_evb_pico")
 set(CUSTOM_MAIN ${CMAKE_CURRENT_SOURCE_DIR}/src/lf_main.c)
-set(LOG_LEVEL "LF_LOG_LEVEL_WARN")
-set(NETWORK_CHANNEL_COAP ON)
 add_compile_options(-fstack-usage)
 
 if (NOT DEFINED LF_MAIN)
@@ -12,7 +10,7 @@ if (NOT DEFINED LF_MAIN)
 endif()
 
 if (NOT DEFINED LOG_LEVEL)
-  set(LOG_LEVEL "LF_LOG_LEVEL_DEBUG")
+  set(LOG_LEVEL "LF_LOG_LEVEL_INFO")
 endif()
 
 include($ENV{REACTOR_UC_PATH}/cmake/ulfc.cmake)
@@ -95,4 +93,23 @@ elseif (LF_SHARED_FEDERATE_BUILD)
   target_link_libraries(${LF_MAIN_TARGET} PUBLIC reactor-uc)
 else()
   lf_build_generated_code(${LF_MAIN_TARGET} ${CMAKE_CURRENT_SOURCE_DIR}/src-gen/${LF_MAIN}/${FEDERATE} ${CUSTOM_MAIN})
+endif()
+
+# CoAP channel: /connect and /disconnect get a longer ACK timeout than /message (COAP_ACK_TIMEOUT_MS = 30 ms in
+# lf_main.c). The first exchange with a peer includes ARP resolution and may hit a peer that is still booting; with
+# 30 ms and one retransmission, a /connect had at most ~75 ms and timed out (-116) on every federate.
+if (TARGET reactor-uc)
+  target_compile_definitions(reactor-uc PUBLIC COAP_UDP_IP_CHANNEL_CONNECT_ACK_TIMEOUT_MS=500)
+  # Largest serialized FederateMessage the apps send (payloads up to ~64 B; all apps here send <= 32 B). Every send
+  # queue slot of every channel holds one; larger messages fail with an error.
+  target_compile_definitions(reactor-uc PUBLIC COAP_UDP_IP_CHANNEL_MAX_MESSAGE_SIZE=96)
+  # Messages per channel that are sent without waiting for the previous ACK (98 B each per channel). A lost message
+  # or ACK only blocks the runtime once the queue is full. FullyConnected (120 peers) needs 1 to fit into RAM.
+  if (NOT DEFINED COAP_SEND_QUEUE_SIZE)
+    set(COAP_SEND_QUEUE_SIZE 4)
+  endif()
+  target_compile_definitions(reactor-uc PUBLIC COAP_UDP_IP_CHANNEL_SEND_QUEUE_SIZE=${COAP_SEND_QUEUE_SIZE})
+  # Diagnostics while investigating the ~450 ms stalls of the CoAP channel: every channel prints its ACK times,
+  # send waits, duplicates and handler times when it is freed. Remove for the benchmark runs.
+  target_compile_definitions(reactor-uc PUBLIC COAP_UDP_IP_CHANNEL_STATS=1)
 endif()
