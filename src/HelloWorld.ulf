@@ -1,9 +1,0 @@
-@platform("Zephyr")
-@timeout(3s)
-main reactor {
-    timer t(0, 1 sec)
-    reaction(t) {=
-        printf("Hello World from R2\n");
-    =}
-}
-
