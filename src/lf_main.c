@@ -17,12 +17,8 @@
 #include <zephyr/net/ethernet.h>
 #include <zephyr/net/ethernet_mgmt.h>
 #include <zephyr/net/socket.h>
-#if defined(CONFIG_COAP_CLIENT)
-#include <zephyr/net/coap.h>
-#include <zephyr/net/coap_client.h>
-#endif
+
 #include <zephyr/sys/byteorder.h>
-#include <zephyr/version.h>
 #include <string.h>
 
 #include <zephyr/task_wdt/task_wdt.h>
@@ -35,20 +31,43 @@
 #include <zephyr/logging/log_backend_net.h>
 
 #include "lf_start.h"
+#include "reactor-uc/clock_synchronization.h"
 
 #define IS_MAIN_C
+#include "main.h"
 #include "benchmark.h"
 
 LOG_MODULE_REGISTER(BENCHMARK);
 
-static const uint32_t TIMEOUT_SEC = 300; // 5 min
+// #include "lamps.c"
+// #include "benchmark.c"
+
+// TODO: temporarily reduced timeout for testing
+static const uint32_t TIMEOUT_SEC = 150; // 600s = 10 min
+
+#if defined(CONFIG_COAP)
+#include <zephyr/net/coap.h>
+// Initial ACK timeout of confirmable CoAP requests (federated messages and the measurement upload). Zephyr's
+// default of 2 s (Kconfig allows >= 1 s only) is meant for unknown networks. On the Lighthouse LAN, one hop of
+// LatencyChain (one-way, incl. LF processing) took 5 ms median and 12.4 ms at most, so a request/ACK round trip
+// stays below ~25 ms. 30 ms (randomized to 30..45 ms) is above that, and a lost message costs 30..45 ms instead of
+// 2..3 s. A peer is declared lost after 5 transmissions (31..46.5 x the timeout = 0.9..1.4 s).
+// Raise it if retransmissions show up although no packets are lost (e.g. with many messages arriving at once).
+#define COAP_ACK_TIMEOUT_MS 30
+
+static void init_coap_transmission_parameters(void) {
+    struct coap_transmission_parameters params = coap_get_transmission_parameters();
+    params.ack_timeout = COAP_ACK_TIMEOUT_MS;
+    coap_set_transmission_parameters(&params);
+}
+#endif
 
 static const struct device *const wdt = DEVICE_DT_GET(DT_ALIAS(watchdog0));
 
 static struct net_mgmt_event_callback lnk_cb;
 static K_SEM_DEFINE(eth_link_sem, 0, 1);
 
-// Catch kernel panics from Zephyr
+// Catch kernel panics from Zephyr (done in reactor-uc zephyr platform)
 // void k_sys_fatal_error_handler(unsigned int reason, const struct arch_esf* esf) {
 //   (void)esf;
 //   printf("Zephyr kernel panic reason = %d\n", reason);
@@ -61,14 +80,48 @@ static K_SEM_DEFINE(eth_link_sem, 0, 1);
 /* Overrides Zephyr's __weak _exit() implementation */
 FUNC_NORETURN void _exit(int status) {
     printk("Application exited with status: %d\n", status);
-    k_msleep(1000);
+    // exit() is also reached from interrupt context, e.g. reactor-uc's k_sys_fatal_error_handler runs in the
+    // fault/SVC exception, where the thread cannot sleep: busy-wait there instead.
+    if (k_is_in_isr()) {
+        k_busy_wait(1000 * USEC_PER_MSEC);
+    } else {
+        k_msleep(1000);
+    }
     sys_reboot(SYS_REBOOT_COLD);
     CODE_UNREACHABLE;
 }
 
-int init(void);
+static int init(void);
 
-void send_measurements(void);
+#if defined(CONFIG_THREAD_ANALYZER)
+#include <zephyr/debug/thread_analyzer.h>
+#endif
+
+#if defined(CONFIG_NET_STATISTICS_USER_API)
+#include <zephyr/net/net_stats.h>
+#include <zephyr/net/net_pkt.h>
+
+// Network diagnostics after the run (see prj.conf): did the stack drop packets, and did a packet or buffer pool run
+// empty? Compare `sent` of one federate with `recv` of its peers to see frames lost on the way.
+static void print_net_diagnostics(void) {
+    struct net_stats st;
+    if (net_mgmt(NET_REQUEST_STATS_GET_ALL, NULL, &st, sizeof(st)) == 0) {
+        printf("NET: ipv4 recv=%u sent=%u drop=%u; udp recv=%u sent=%u drop=%u chkerr=%u; processing_error=%u\n",
+               st.ipv4.recv, st.ipv4.sent, st.ipv4.drop, st.udp.recv, st.udp.sent, st.udp.drop, st.udp.chkerr,
+               st.processing_error);
+        printf("NET: bytes recv=%u sent=%u; ip_errors proto=%u chk=%u\n", (unsigned)st.bytes.received,
+               (unsigned)st.bytes.sent,
+               st.ip_errors.protoerr, st.ip_errors.chkerr);
+    }
+    struct k_mem_slab *rx, *tx;
+    struct net_buf_pool *rx_data, *tx_data;
+    net_pkt_get_info(&rx, &tx, &rx_data, &tx_data);
+    printf("NET: max used: rx pkts %u/%u, tx pkts %u/%u, rx bufs %u/%u, tx bufs %u/%u\n",
+           (unsigned)k_mem_slab_max_used_get(rx), (unsigned)rx->info.num_blocks,
+           (unsigned)k_mem_slab_max_used_get(tx), (unsigned)tx->info.num_blocks, rx_data->max_used,
+           rx_data->pool_size, tx_data->max_used, tx_data->pool_size);
+}
+#endif
 
 int main(void) {
     if (0 != init()) { // platform dependent custom initialization
@@ -76,11 +129,25 @@ int main(void) {
         sys_reboot(SYS_REBOOT_COLD); // reboot into linc-boot bootloader
         return -1;
     }
+    
+#if defined(CONFIG_COAP)
+    // Before lf_start: the CoAP network channel reads the default parameters when it is constructed.
+    init_coap_transmission_parameters();
+#endif
 
     printf("Initialized, starting micro-LF runtime!\n");
+    record_lf_start_time();
     lf_start(); // run lingua franca (until LF shutdown/timeout)
 
     printf("micro-LF runtime terminated, sending measurements...\n");
+#if defined(CONFIG_NET_STATISTICS_USER_API)
+    print_net_diagnostics(); // before the upload, which adds its own traffic
+#endif
+#if defined(CONFIG_THREAD_ANALYZER)
+    k_msleep(200); // let the log thread send the lines above, so the stack report does not overflow the log buffer
+    thread_analyzer_print(0); // stack usage of every thread that still exists, and of the ISR stack
+    k_msleep(200);
+#endif
     send_measurements(); // send results after completion
 
     printf("Rebooting...\n");
@@ -89,17 +156,20 @@ int main(void) {
     return 0;
 }
 
-int init_watchdog() {
-    // configure hardware watchdog
+static int init_watchdog() {
+    // The bootloader starts the hardware watchdog (~8s) before it boots the application. It guards only the boot:
+    // once the task watchdog (a kernel timer with a long timeout) runs, the hardware watchdog is disabled.
+    // (Using it as the task_wdt's hardware fallback, fed every CONFIG_TASK_WDT_MIN_TIMEOUT ms, reset the devices
+    // right after boot.)
     assert(device_is_ready(wdt));
 
+    // Safety: (re)start the hardware watchdog with 8s ourselves, independent of how the bootloader left it, so the
+    // device resets if the task watchdog setup below fails or hangs.
     struct wdt_timeout_cfg wdt_config;
     wdt_config.flags = WDT_FLAG_RESET_SOC;
     wdt_config.window.min = 0;
     wdt_config.window.max = 8000; // 8s timeout
     wdt_config.callback = NULL;
-
-
     if (0 > wdt_install_timeout(wdt, &wdt_config)) {
         printf("Failed to install watchdog timeout!\n");
         return -1;
@@ -108,26 +178,24 @@ int init_watchdog() {
         printf("Failed to setup watchdog!\n");
         return -1;
     }
-    // printf("Hardware watchdog setup done!\n");
 
-    // configure zephyr task watchdog to reset after some (large timeout)
-    if (0 > task_wdt_init(NULL /* don't setup HW watchdog here */)) {
+    if (0 > task_wdt_init(NULL /* no hardware fallback */)) {
         printf("Task Watchdog init failed!\n");
         return -1;
     }
 
+    // The only task watchdog channel is never fed: it resets the device TIMEOUT_SEC after boot at the latest.
     if (0 > task_wdt_add(TIMEOUT_SEC*1000 /*timeout in ms*/, NULL /*no callback -> system reset handler*/, NULL /*no user data*/)) {
         printf("Task Watchdog add failed!\n");
         return -1;
     }
 
     printf("Task Watchdog started with timeout %ds!\n", TIMEOUT_SEC);
-    // disable the HW wdt since we started the longer task_wdt
+    // disable the hardware watchdog, the task watchdog with the longer timeout takes over
     if (0 > wdt_disable(wdt)) {
         printf("Could not disable hardware watchdog!\n");
         return -1;
     }
-    // printf("Disabled hardware watchdog!\n");
     return 0;
 }
 
@@ -142,7 +210,7 @@ static void link_mgmt_handler(struct net_mgmt_event_callback *cb,
     }
 }
 
-int init_network(uint8_t id) {
+static int init_network(uint8_t id) {
     struct net_if *iface = net_if_get_default();
 
     // MAC
@@ -208,7 +276,7 @@ int init_network(uint8_t id) {
     return 0;
 }
 
-int init_net_logging() {
+static int init_net_logging() {
     // printf("Starting network logging backend\n");
 
     if (!log_backend_net_set_addr("192.168.0.1:59072")) {
@@ -226,13 +294,13 @@ int init_net_logging() {
     return 0;
 }
 
-/*
-    TODO:
-    - watchdog reset / feed DONE (maybe integrate in a contained reactor?)
-    - logging over uart (or RTT or ideally network) DONE (uart works for now! -> try out Zephyr's network logging)
-    - uLF startup-timeout annotation (and use it!) -> NO, use Zephyr task_wdt for longer timeout
-*/
-int init(void) {
+static uint8_t own_id = 0;
+
+uint8_t node_id(void) {
+    return own_id;
+}
+
+static int init(void) {
     // printf("Initializing watchdog...\n");
     int ret = init_watchdog();
     if (ret < 0) {
@@ -250,6 +318,7 @@ int init(void) {
     }
 
     // printf("Initializing network interface...\n");
+    own_id = (uint8_t)id;
     ret = init_network(id);
     if (ret < 0) {
         return ret;
@@ -262,259 +331,6 @@ int init(void) {
     return 0;
 }
 
-// TODO: maybe move benchmark related functions and variables into separate file
-
-// benchmark
-// memory usage: 3 * 8 bytes * N_MEASUREMENTS (= 24KiB for 1000 measurements)
-// The lag is not stored, it is computed in post-processing: lag = physical - logical.
-
-static instant_t logical[N_MEASUREMENTS];
-static instant_t physical[N_MEASUREMENTS];
-static interval_t latencies[N_MEASUREMENTS];
-static size_t measurement_index = 0;
-
 uint8_t random_byte(void) {
     return sys_rand8_get();
-}
-
-bool new_measurement(instant_t logical_time, instant_t physical_time, instant_t physical_time_at_start) {
-    if (measurement_index >= N_MEASUREMENTS) {
-        return false;
-    }
-    logical[measurement_index] = logical_time;
-    physical[measurement_index] = physical_time;
-    latencies[measurement_index] = physical_time - physical_time_at_start;
-    measurement_index++;
-
-    return measurement_index < N_MEASUREMENTS;
-}
-
-void _print_measurements(interval_t *measurements, size_t length) {
-    printf("[");
-    for (size_t i = 0; i < length; i++) {
-        if (i < length-1) {
-            printf("%llu, ", measurements[i]);
-        } else {
-            printf("%llu", measurements[i]);
-        }
-    }
-    printf("]\n");
-}
-
-void print_measurements() {
-    printf("Logical times:");
-    _print_measurements(logical, measurement_index);
-    printf("Physical times:");
-    _print_measurements(physical, measurement_index);
-    printf("Latencies:");
-    _print_measurements(latencies, measurement_index);
-}
-
-// The measurements are uploaded to the metrics-collector at COLLECTOR_IP after the benchmark: via TCP if TCP
-// is enabled in the network stack (CONFIG_NET_TCP), otherwise via CoAP (CONFIG_COAP_CLIENT). This does not
-// depend on the network channel used by the federates. Only one transport is used, so the measurements are
-// never sent twice. Only the valid measurements are sent, as raw little-endian int64 values. The node id is
-// the last byte of the source IP address. Without TCP and CoAP, the measurements are only printed to the log.
-#define COLLECTOR_IP "192.168.0.1"
-
-#if defined(CONFIG_NET_TCP)
-#define UPLOAD_TRANSPORT "TCP"
-#elif defined(CONFIG_COAP_CLIENT)
-#define UPLOAD_TRANSPORT "CoAP"
-#endif
-
-#if defined(CONFIG_COAP_CLIENT) && !defined(CONFIG_NET_TCP)
-// Confirmable CoAP POST requests with a dedicated CoAP client (separate from the federated network channel).
-// Every chunk is retransmitted by the CoAP client until the collector acknowledged it.
-//   POST /m/<field>/<byte offset>   payload: the raw bytes of the field
-//   POST /m/done/<count>            all chunks sent, <count> measurements are valid
-// Fields: 0 = logical, 1 = physical, 2 = latency.
-#define COLLECTOR_PORT 5683
-#define CHUNK_SIZE     768 // fits into CONFIG_COAP_CLIENT_MESSAGE_SIZE (880) incl. the CoAP header
-#define SEND_ATTEMPTS  5
-
-// Zephyr 4.3 changed the coap_client request and callback API.
-#if ZEPHYR_VERSION_CODE >= ZEPHYR_VERSION(4, 2, 99)
-#define UPLOAD_COAP_CLIENT_API_V2 1
-#else
-#define UPLOAD_COAP_CLIENT_API_V2 0
-#endif
-
-static struct coap_client upload_client; // needs CONFIG_COAP_CLIENT_MAX_INSTANCES >= channel clients + 1
-static int upload_sock = -1;
-static K_SEM_DEFINE(upload_done, 0, 1);
-static int16_t upload_result;
-
-static void upload_response(int16_t result_code, bool last_block) {
-    if (last_block) {
-        upload_result = result_code;
-        k_sem_give(&upload_done);
-    }
-}
-
-#if UPLOAD_COAP_CLIENT_API_V2
-static void upload_cb(const struct coap_client_response_data *data, void *user_data) {
-    (void)user_data;
-    upload_response(data->result_code, data->last_block);
-}
-#else
-static void upload_cb(int16_t result_code, size_t offset, const uint8_t *payload, size_t len, bool last_block,
-                      void *user_data) {
-    (void)offset;
-    (void)payload;
-    (void)len;
-    (void)user_data;
-    upload_response(result_code, last_block);
-}
-#endif
-
-/** Send one confirmable POST and wait for the response. Returns the CoAP response code or a negative errno. */
-static int upload_request(const struct sockaddr *collector, const char *path, const uint8_t *data, size_t len) {
-    struct coap_client_request req;
-    memset(&req, 0, sizeof(req));
-    req.method = COAP_METHOD_POST;
-    req.confirmable = true;
-#if UPLOAD_COAP_CLIENT_API_V2
-    strncpy(req.path, path, sizeof(req.path) - 1);
-#else
-    req.path = path; // stays valid, we block until the request completed
-#endif
-    req.fmt = COAP_CONTENT_FORMAT_APP_OCTET_STREAM;
-    req.payload = data; // not copied: stays valid, we block until the request completed
-    req.len = len;
-    req.cb = upload_cb;
-
-    int ret = -EAGAIN;
-    // The client may still be busy for a moment after it called back for the previous request.
-    for (int i = 0; i < 100 && (ret == -EAGAIN || ret == -EALREADY); i++) {
-        ret = coap_client_req(&upload_client, upload_sock, collector, &req, NULL);
-        if (ret == -EAGAIN || ret == -EALREADY) {
-            k_msleep(1);
-        }
-    }
-    if (ret < 0) {
-        return ret;
-    }
-    // The CoAP client always calls back: with the response, or with an error after the last retransmission.
-    k_sem_take(&upload_done, K_FOREVER);
-    return upload_result;
-}
-
-static bool send_chunk(const struct sockaddr *collector, const char *path, const uint8_t *data, size_t len) {
-    for (int attempt = 1; attempt <= SEND_ATTEMPTS; attempt++) {
-        int ret = upload_request(collector, path, data, len);
-        if (ret == COAP_RESPONSE_CODE_CHANGED) {
-            return true;
-        }
-        printf("Uploading %s failed (%d), attempt %d/%d\n", path, ret, attempt, SEND_ATTEMPTS);
-    }
-    return false;
-}
-
-static bool send_field(const struct sockaddr *collector, int field, const void *values, size_t len) {
-    char path[32];
-    const uint8_t *bytes = (const uint8_t *)values;
-    for (size_t offset = 0; offset < len; offset += CHUNK_SIZE) {
-        size_t chunk = len - offset < CHUNK_SIZE ? len - offset : CHUNK_SIZE;
-        snprintf(path, sizeof(path), "m/%d/%u", field, (unsigned)offset);
-        if (!send_chunk(collector, path, bytes + offset, chunk)) {
-            return false;
-        }
-    }
-    return true;
-}
-
-static bool upload_measurements(const struct sockaddr *collector, size_t len) {
-    upload_sock = zsock_socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
-    if (upload_sock < 0) {
-        printf("Failed to create upload socket: %d\n", errno);
-        return false;
-    }
-    int ret = coap_client_init(&upload_client, NULL);
-    if (ret < 0) {
-        printf("Failed to init upload CoAP client (%d). Check CONFIG_COAP_CLIENT_MAX_INSTANCES\n", ret);
-        zsock_close(upload_sock);
-        return false;
-    }
-
-    char path[32];
-    snprintf(path, sizeof(path), "m/done/%u", (unsigned)measurement_index);
-    bool ok = send_field(collector, 0, logical, len) && send_field(collector, 1, physical, len) &&
-              send_field(collector, 2, latencies, len) && send_chunk(collector, path, NULL, 0);
-    zsock_close(upload_sock);
-    return ok;
-}
-
-#elif defined(CONFIG_NET_TCP)
-// One TCP connection: <count: uint32> <logical: count x int64> <physical: count x int64> <latency: count x int64>
-#define COLLECTOR_PORT 1234
-
-static bool send_all(int sock, const void *buf, size_t len) {
-    const uint8_t *ptr = (const uint8_t *)buf;
-    while (len > 0) {
-        ssize_t sent = zsock_send(sock, ptr, len, 0);
-        if (sent < 0) {
-            if (errno == EINTR) {
-                continue; // interrupted, retry immediately
-            }
-            if (errno == EAGAIN || errno == EWOULDBLOCK) {
-                k_msleep(10); // network buffers temporarily full
-                continue;
-            }
-            printf("Send failed: %d\n", errno);
-            return false;
-        }
-        if (sent == 0) {
-            return false; // peer closed the connection
-        }
-        ptr += sent;
-        len -= sent;
-    }
-    return true;
-}
-
-static bool upload_measurements(const struct sockaddr *collector, size_t len) {
-    int sock = zsock_socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
-    if (sock < 0) {
-        printf("Failed to create socket: %d\n", errno);
-        return false;
-    }
-    int retries = 5;
-    while (zsock_connect(sock, collector, sizeof(struct sockaddr_in)) < 0) {
-        printf("Connect failed: %d\n", errno);
-        if (--retries == 0) {
-            zsock_close(sock);
-            return false;
-        }
-        k_msleep(1000);
-    }
-
-    uint32_t count = sys_cpu_to_le32((uint32_t)measurement_index);
-    bool ok = send_all(sock, &count, sizeof(count)) && send_all(sock, logical, len) &&
-              send_all(sock, physical, len) && send_all(sock, latencies, len);
-    zsock_shutdown(sock, ZSOCK_SHUT_RDWR);
-    zsock_close(sock);
-    return ok;
-}
-#endif
-
-void send_measurements() {
-#if defined(UPLOAD_TRANSPORT)
-    struct sockaddr_in collector = {0};
-    collector.sin_family = AF_INET;
-    collector.sin_port = htons(COLLECTOR_PORT);
-    zsock_inet_pton(AF_INET, COLLECTOR_IP, &collector.sin_addr);
-
-    printf("Uploading %u measurements to %s:%d via %s\n", (unsigned)measurement_index, COLLECTOR_IP,
-           COLLECTOR_PORT, UPLOAD_TRANSPORT);
-    const size_t len = measurement_index * sizeof(instant_t); // only the valid measurements
-    if (upload_measurements((struct sockaddr *)&collector, len)) {
-        printf("Uploaded measurements\n");
-    } else {
-        printf("Uploading measurements failed\n");
-    }
-#else
-    printf("Neither TCP nor CoAP is enabled, printing the measurements instead of uploading them\n");
-    print_measurements();
-#endif
 }

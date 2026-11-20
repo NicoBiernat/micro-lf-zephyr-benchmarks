@@ -95,6 +95,15 @@ else()
   lf_build_generated_code(${LF_MAIN_TARGET} ${CMAKE_CURRENT_SOURCE_DIR}/src-gen/${LF_MAIN}/${FEDERATE} ${CUSTOM_MAIN})
 endif()
 
+# Benchmarking code, usable from all LF programs via #include "benchmark.h"
+target_sources(${LF_MAIN_TARGET} PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/benchmark.c)
+# Build id of the configuration (build_benchmark.sh), uploaded with the measurements. Only benchmark.c depends on
+# it, so a new id recompiles only this file.
+if (DEFINED BENCHMARK_BUILD_ID)
+  set_source_files_properties(${CMAKE_CURRENT_SOURCE_DIR}/src/benchmark.c PROPERTIES
+                              COMPILE_DEFINITIONS BENCHMARK_BUILD_ID=${BENCHMARK_BUILD_ID}u)
+endif()
+
 # CoAP channel: /connect and /disconnect get a longer ACK timeout than /message (COAP_ACK_TIMEOUT_MS = 30 ms in
 # lf_main.c). The first exchange with a peer includes ARP resolution and may hit a peer that is still booting; with
 # 30 ms and one retransmission, a /connect had at most ~75 ms and timed out (-116) on every federate.
