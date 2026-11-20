@@ -114,6 +114,44 @@ west build -b adafruit_feather -p always -- -DLF_MAIN=Blinky
 
 With `west`, CMake arguments are separated from `west` arguments with a `--`.
 
+## Building configurations of a federated benchmark
+
+`build_benchmark.sh` builds one or more configurations of a federated program, each into its own directory
+`builds/<name>` with one firmware per federate (`<id>.bin`, id = last byte of the federate's IP), the configured
+source and a `build.json` (program, parameters, versions, build id and the federates with id, IP, instance and bank
+index).
+
+A configuration sets parameters of the `federated reactor` and literals that must be literals for the compiler (e.g.
+`after 10ms` or `@maxwait(0)`), which are marked with a comment naming a key:
+
+```lf
+sender.out -> receivers.in after 10ms // config: after
+```
+
+Several values per key build every combination:
+
+```sh
+./build_benchmark.sh Star n_receivers=1,15,118 after=0,10ms
+```
+
+`channel=coap` or `channel=tcp` selects the network channel: it replaces the `@interface_coap`/`@interface_tcp`
+annotations of all federates (the addresses stay) and, for TCP, adds a Kconfig overlay with TCP, POSIX threads and
+socket limits sized to the largest number of peers of a federate in the build.
+
+Every binary uploads the build id of its configuration with its measurements, so the metrics-collector only accepts
+results of firmware from the build directory it was started on:
+
+```sh
+linc-updater -multi-binary -firmware-path builds/Star-n_receivers=118-after=10ms
+metrics-collector -build builds/Star-n_receivers=118-after=10ms
+```
+
+`-e EXPERIMENT` tags the builds with an experiment of the run plan (stored in `build.json`, name prefix), e.g.
+`./build_benchmark.sh -e T1.3 Star n_receivers=1,15,118 after=0` builds `builds/T1.3-Star-n_receivers=1-after=0`, ...
+The analysis (`analysis/analyze.py`) groups the runs by it: `report.md` has one section per experiment with the
+runs, their key numbers and checks, findings, figures and the build commands of the experiments that depend on it;
+`checks.md` says per run whether its results are complete and usable. A repetition is another run of the same build.
+
 ## Log level
 
 The log level of the micro-LF app can be changed by setting the variable `LOG_LEVEL` in [CMakeLists.txt](./CMakeLists.txt) or by modifying it on the command line:

@@ -49,12 +49,18 @@ endif()
 set(LF_MAIN_TARGET app)
 target_include_directories(app PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
 
+# Generated code of the program. build_benchmark.sh generates every configuration into its own directory
+# (src-gen/builds/<configuration>/<LF_MAIN>) and passes it.
+if (NOT DEFINED LF_SRC_GEN_DIR)
+  set(LF_SRC_GEN_DIR ${CMAKE_CURRENT_SOURCE_DIR}/src-gen/${LF_MAIN})
+endif()
+
 lf_setup()
 if (NOT DEFINED NO_LFC)
   lf_run_lfc(OUTPUT_DIR ${CMAKE_CURRENT_SOURCE_DIR}/ FILES src/${LF_MAIN}.ulf)
 endif()
 if (NOT DEFINED FEDERATE)
-  lf_build_generated_code(${LF_MAIN_TARGET} ${CMAKE_CURRENT_SOURCE_DIR}/src-gen/${LF_MAIN} ${CUSTOM_MAIN})
+  lf_build_generated_code(${LF_MAIN_TARGET} ${LF_SRC_GEN_DIR} ${CUSTOM_MAIN})
 elseif (LF_SHARED_FEDERATE_BUILD)
   # Shared build of all federates of a program (see build.sh): the Zephyr kernel, its libraries and
   # the reactor-uc runtime are built once in this build directory. build.sh copies the generated code
@@ -62,7 +68,7 @@ elseif (LF_SHARED_FEDERATE_BUILD)
   # federate's own code and re-runs Zephyr's link. This requires all federates to share Kconfig,
   # devicetree and the generated compile definitions (FEDERATE is the first federate, whose
   # Include.cmake provides them).
-  include(${CMAKE_CURRENT_SOURCE_DIR}/src-gen/${LF_MAIN}/${FEDERATE}/Include.cmake)
+  include(${LF_SRC_GEN_DIR}/${FEDERATE}/Include.cmake)
 
   # Use the real location of the runtime and a fixed binary directory, so the runtime does not depend
   # on which federate is built. With --runtime-symlink, the entries of src-gen/.../reactor-uc are
@@ -92,7 +98,7 @@ elseif (LF_SHARED_FEDERATE_BUILD)
   target_include_directories(${LF_MAIN_TARGET} PRIVATE ${LF_FEDERATE_SRC_DIR})
   target_link_libraries(${LF_MAIN_TARGET} PUBLIC reactor-uc)
 else()
-  lf_build_generated_code(${LF_MAIN_TARGET} ${CMAKE_CURRENT_SOURCE_DIR}/src-gen/${LF_MAIN}/${FEDERATE} ${CUSTOM_MAIN})
+  lf_build_generated_code(${LF_MAIN_TARGET} ${LF_SRC_GEN_DIR}/${FEDERATE} ${CUSTOM_MAIN})
 endif()
 
 # Lighthouse lamp driver (SPI1), usable from all LF programs via #include "lamps.h"
