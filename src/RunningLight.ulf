@@ -1,127 +1,188 @@
-
 preamble {=
-    // benchmark.h provides: watchdog_feed(), random_byte() and new_measurement()
     #include "benchmark.h"
+    #include "lamps.h"
+    #include "lighthouse_windows.h"
+
+    // The message passed along the chain: the color of the light and, as in LatencyChain, the physical time at
+    // which the source sent it (for the latency measurement).
+    typedef struct {
+        instant_t sent;
+        uint8_t r, g, b;
+    } light_t;
 =}
 
-// TODO: look at ThreadRing and maybe implement LatencyChain like that or add ThreadRing separately
+/**
+ * RunningLight: LatencyChain (open loop), but every federate shows the message as a light running over its lamps
+ * before it forwards it.
+ *
+ * Every period, the source starts a light with a random color and sends it along the chain
+ *     srcdst -> fwds[0] -> ... -> fwds[n_fwds - 1] -> last -> srcdst
+ * so several lights run through the chain at once.
+ * - Every federate shows the light on its lamps, one after the other, each for `delay`, then passes it on. All lamp
+ *   steps are `delay` apart in logical time, also between federates: the last lamp of one federate goes off at the
+ *   same logical time as the first lamp of the next one goes on.
+ * - Every forwarder records the one-way latency from the source (this relies on the clock sync).
+ * - The source records the round-trip time on its own clock (no clock sync needed).
+ *
+ * The chain itself uses logical connections with `after 0`. The last link back to the source is a physical
+ * connection, as in LatencyChain: the source's timer runs ahead of the returning lights, so a logical link would
+ * make the replies late.
+ *
+ * The period is `spacing` lamps: period = spacing * delay. spacing must be larger than the number of lamps of any
+ * federate (at most 6), so that a federate never shows two lights at once. The Lighthouse facade has 28 windows per
+ * floor, numbered row by row, so lights `spacing` lamps apart are spacing mod 28 columns apart on neighboring
+ * floors: 27 (or 29) forms a diagonal line, 28 a vertical one. This needs the chain to follow the window order,
+ * so the source has id 14 and `last` id 13 (the other way around than in LatencyChain): the chain runs through the
+ * windows of 14, 15, ... and ends with the windows of 13, directly before the source's, so the light wraps around.
+ */
+@timeout(300s) // a demo run; the source also stops the run when new_measurement returns false
+@platform("zephyr")
+@logging("INFO")
+federated reactor(n_fwds: int = 1, delay: time = 100ms, period: time = 2700ms) { // period = 27 * delay (diagonal)
+    @maxwait(0) // do not wait for an input to advance logical time
+    @clock_sync(grandmaster=true)
+    // @interface_tcp(name="if1", address="192.168.1.14")
+    @interface_coap(name="coap0", address="192.168.1.14") // .14 and .13 swapped compared to LatencyChain, see above
+    srcdst = new SourceAndDestination(delay = delay, period = period)
 
-@logging("WARN")
-@timeout(60s)
-federated reactor {
-    /*
-    IMPORTANT:
-    The ordering of the reactors and the IP addresses is important!
-    Also, the naming is chosen, such that the ordering is preserved when alphabetically listed.
-    */
-    // @maxwait(0)
-    @interface_tcp(name="if1", address="192.168.1.1")
-    f1_srcdst = new SourceAndDestination(period = 1s, n_fwds = 2) // SET N HERE AND DOWN THERE
-    
-    // @maxwait(0)
-    @interface_tcp(name="if1", address="192.168.1.2")
-    f2_fwds = new[2] LampsForwarder() // SET N HERE AND UP THERE
-    
+    // A bank cannot be split, so the last forwarder is a separate instance for the physical link.
+    // Unlike in LatencyChain, the forwarders have own events (the lamp steps), so they must not wait for an input:
+    // with the default maxwait (forever), every lamp step would wait for the next light. This is safe, because a
+    // forwarder has no own events left when the next light arrives (see spacing above).
+    @maxwait(0)
+    // @interface_tcp(name="if1", address="192.168.1.13")
+    @interface_coap(name="coap0", address="192.168.1.13")
+    last = new Forwarder(delay = delay)
+
+    @maxwait(0)
+    // @interface_tcp(name="if1", address="192.168.1.15")
+    @interface_coap(name="coap0", address="192.168.1.15")
+    fwds = new[n_fwds] Forwarder(delay = delay)
+
     // daisy-chain setup:
-    f1_srcdst.out, f2_fwds.out -> f2_fwds.in, f1_srcdst.in after 0 // 0 delay to break causality cycle
+    // @buffer(8): after a stall upstream (e.g. a CoAP retransmission), several messages arrive at once.
+    // The default of 1 drops all but the first ("Input buffer ... is full"). 8 covers a stall of 8 periods;
+    // it is cheap here, because every federate has only one input connection.
+    @buffer(8)
+    srcdst.out, fwds.out -> fwds.in, last.in after 0 // after 0 prevents stp violations
+    @buffer(8)
+    last.out ~> srcdst.in // physical: tagged at arrival, never late
 }
 
-reactor LampsForwarder(bank_index: int = 0, delay: time = 10ms) {
-    preamble{=
-        void lamp_set_color(size_t index, uint64_t color) {
-            // TODO:
-            // send SetColor command via SPI to correct lamp
-        }
-        #define N_FEDERATES 145
-        uint8_t num_lamps[N_FEDERATES] = {0,2,4,3,2,2,2,3,2,2,2,2,2,3,3,3,3,3,3,2,2,4,2,4,3,3,2,3,3,3,4,3,3,4,3,5,0,4,3,3,3,3,2,2,3,3,3,4,3,5,0,2,2,2,2,2,3,4,2,3,3,3,2,2,2,2,2,3,3,2,3,4,3,6,2,2,4,4,2,2,3,3,3,2,2,2,3,3,3,3,2,5,0,3,3,4,3,3,2,3,2,2,3,4,2,3,2,3,3,3,4,4,3,2,3,2,3,2,2,2,2,2,2,3,3,2,3,2,2,3,2,3,3,2,3,3,3,3,3,2,3,4,2,2,3};
-        uint8_t id_to_num_lamps(uint8_t id) {
-            if (id >= N_FEDERATES) {
-                return 0;
-            }
-            return num_lamps[id];
-        }
-    =}
-    input in: uint64_t
-    output out: uint64_t
-    logical action next: uint64_t
+// Shows a light on the lamps of this federate: one lamp after the other, each for `delay`, then passes the light on.
+// Only one light can be on the lamps of a federate at a time, which the period of the source guarantees.
+reactor Lamps(delay: time = 100ms) {
+    input in: light_t
+    output out: light_t
+    logical action next: light_t
 
-    state current_lamp: int = 0
-    state num_lamps: int = 0
+    state lamp: int = 0 // the lamp that is currently on
 
     reaction(startup) {=
-        self->num_lamps = id_to_num_lamps(self->bank_index);
+        if (lamps_init(lh_num_lamps(node_id())) < 0) {
+            printf("RunningLight: lamp SPI not ready\n");
+        }
+        lamps_set_all(0, 0, 0);
+        printf("RunningLight: %u lamps\n", lamps_count());
     =}
 
-    reaction(in) -> next {=
-        // set first lamp on
-        self->current_lamp = 0;
-        lamp_set_color(self->current_lamp, in->value);
-        lf_schedule(next, self->delay);
+    reaction(in) -> next, out {=
+        if (lamps_count() == 0) { // no lamps: pass the light on at the same logical time
+            lf_set(out, in->value);
+            return;
+        }
+        self->lamp = 0;
+        lamp_set_color(self->lamp, in->value.r, in->value.g, in->value.b);
+        lf_schedule(next, self->delay, in->value);
     =}
 
     reaction(next) -> next, out {=
-        // turn previous lamp off
-        lamp_set_color(self->current_lamp, 0);
-        // check if we should loop
-        if (self->current_lamp+1 < self->num_lamps) {
-            // we have lamps left, schedule next again
+        lamp_set_color(self->lamp, 0, 0, 0);
+        self->lamp++;
+        if (self->lamp < lamps_count()) {
+            lamp_set_color(self->lamp, next->value.r, next->value.g, next->value.b);
             lf_schedule(next, self->delay, next->value);
-        } else {
-            // this was the last lamp, schedule last
-            lf_schedule(last, self->delay, next->value);
+        } else { // the last lamp was on for one delay: the next lamp is on the next federate
+            lf_set(out, next->value);
         }
+    =}
+}
 
-        // turn next lamp on
-        self->current_lamp++;
-        lamp_set_color(self->current_lamp, next->value);
+reactor Forwarder(bank_index: int = 0, delay: time = 100ms) {
+    input in: light_t
+    output out: light_t
+
+    lamps = new Lamps(delay = delay)
+    in -> lamps.in
+    lamps.out -> out
+
+    reaction(startup) {=
+        record_startup(env); // federation startup time, see lf_main.c
+        printf("Forwarder #%d startup\n", self->bank_index);
     =}
 
-    reaction(last) -> out {=
-        // turn last lamp off
-        lamp_set_color(self->current_lamp, 0);
-        // send color signal out to next federate
-        lf_set(out);
+    reaction(in) {=
+        instant_t phy = env->get_physical_time(env);
+        instant_t logic = env->get_logical_time(env);
+        new_measurement(logic, phy, in->value.sent); // latency is up to this forwarder
+    =}
+
+    reaction(shutdown) {=
+        record_shutdown(env); // federation shutdown time, see lf_main.c
+        printf("Forwarder #%d shutdown\n", self->bank_index);
     =}
 }
 
 // Source and Destination in one reactor/federate such that it can correctly measure the latency
 // (otherwise the physical clocks of source and destination might differ)
-reactor SourceAndDestination(period: time = 100ms, n_fwds: size_t = 2) {
-    // timer ticker(0, period)
-    logical action next;
-
-    output out: instant_t
-    input in: instant_t
-
-    state count: int = 0
-    
-    reaction(startup) -> next {=
-        LF_WARN(BENCHMARK, "LatencyChain: Startup with %d forwarders", self->n_fwds);
-        lf_schedule(next, 0);
-    =}
-    
-    reaction(next) -> out, next {=
-        if (self->count < N_MEASUREMENTS) {
-            lf_set(out, env->get_physical_time(env));
-            self->count++;
-            lf_schedule(next, self->period);
+reactor SourceAndDestination(delay: time = 100ms, period: time = 2700ms) {
+    preamble {=
+        // A random fully saturated color (random hue), so that every light is clearly visible.
+        static light_t random_light(void) {
+            uint8_t h = random_byte();
+            uint8_t up = (uint8_t)((h % 43) * 6), down = 255 - up;
+            switch (h / 43) {
+                case 0: return (light_t){.r = 255, .g = up, .b = 0};
+                case 1: return (light_t){.r = down, .g = 255, .b = 0};
+                case 2: return (light_t){.r = 0, .g = 255, .b = up};
+                case 3: return (light_t){.r = 0, .g = down, .b = 255};
+                case 4: return (light_t){.r = up, .g = 0, .b = 255};
+                default: return (light_t){.r = 255, .g = 0, .b = down};
+            }
         }
+    =}
+    timer send(0, period)
+
+    output out: light_t
+    input in: light_t
+
+    lamps = new Lamps(delay = delay)
+    lamps.out -> out
+
+    reaction(startup) {=
+        record_startup(env); // federation startup time, see lf_main.c
+        printf("RunningLight: startup, delay %lld ms, period %lld ms\n", (long long)(self->delay / 1000000LL),
+               (long long)(self->period / 1000000LL));
+    =}
+
+    reaction(send) -> lamps.in {=
+        light_t light = random_light();
+        light.sent = env->get_physical_time(env);
+        lf_set(lamps.in, light);
     =}
 
     reaction(in) {=
         instant_t phy = env->get_physical_time(env);
-        instant_t log = env->get_logical_time(env);
-        if (!new_measurement(log, phy, in->value)) {
-            // we got all measurements
-            LF_INFO(BENCHMARK, "Benchmark done!");
-
-            LF_INFO(BENCHMARK, "[SourceAndDestination] Lags:");
-            print_measurements(lags, N_MEASUREMENTS);
-            LF_INFO(BENCHMARK, "[SourceAndDestination] Latencies:");
-            print_measurements(latencies, N_MEASUREMENTS);
-            
+        instant_t logic = env->get_logical_time(env);
+        if (!new_measurement(logic, phy, in->value.sent)) { // latency = round-trip time
+            printf("RunningLight done!\n");
+            record_shutdown_request(env); // see lf_main.c
             env->request_shutdown(env, 0);
         }
-        // LF_WARN(BENCHMARK, "[Lag] %lld [Latency] %lld", phy - log, phy - in->value);
+    =}
+
+    reaction(shutdown) {=
+        record_shutdown(env); // federation shutdown time, see lf_main.c
+        printf("SourceAndDestination shutdown\n");
     =}
 }

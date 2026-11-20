@@ -1,0 +1,141 @@
+/**
+ * Metronome: a clock-synchronization demo for decentralized micro-LF.
+ *
+ * Every federate flashes its outputs at the same logical times, driven only by its own local timer.
+ * No application messages are exchanged: all federates agree on the beat times only through the
+ * common start tag and the clock synchronization. If the clocks are synchronized, the whole building
+ * flashes simultaneously; any visible offset between two rooms is the clock-sync error plus the
+ * scheduling jitter of the two federates.
+ *
+ * Outputs of every federate at each beat:
+ * - the on-board LED (GP25)
+ * - GPIO MARKER_PIN (GP28, not used by the Lighthouse hardware), for measuring the true skew between
+ *   boards with a logic analyzer (rising edge = beat)
+ * - all lamps of the controller (src/lamps.c): white on accented beats, orange otherwise
+ *
+ * Every federate also records (logical time, physical time) for each beat. The lag
+ * (physical - logical) is uploaded to the metrics-collector after the program ended, so the spread of
+ * the lags across federates at the same logical time estimates the simultaneity (together with the
+ * clock-sync error).
+ *
+ * Topology: the conductor is the clock-sync grandmaster and connected to every beat federate (star),
+ * so every federate is exactly one hop away from the grandmaster. The connection only exists to make
+ * the federates neighbors for the startup and clock-sync protocols; it never carries a message.
+ */
+
+preamble {=
+    // benchmark.h provides new_measurement() and print_measurements() (implemented in lf_main.c)
+    #include "benchmark.h"
+    #include <zephyr/kernel.h>
+    #include <zephyr/drivers/gpio.h>
+
+    #define MARKER_PIN 28
+
+    static const struct gpio_dt_spec metronome_led = GPIO_DT_SPEC_GET(DT_ALIAS(led0), gpios);
+    static const struct device *const metronome_gpio = DEVICE_DT_GET(DT_NODELABEL(gpio0));
+
+    #include "lamps.h"
+    #include "lighthouse_windows.h"
+
+    static inline void lamps_set(bool on, bool accent) {
+        if (!on) {
+            lamps_set_all(0, 0, 0);
+        } else if (accent) {
+            lamps_set_all(255, 255, 255);
+        } else {
+            lamps_set_all(255, 120, 0);
+        }
+    }
+=}
+
+@logging("INFO")
+@timeout(80s) // 10 s warmup + 140 beats of 500 ms (all parameters are set in Beat below)
+federated reactor(n_federates: int = 1) {
+
+    @clock_sync(grandmaster=true)
+    @interface_coap(name="coap0", address="192.168.1.13")
+    conductor = new Beat()
+
+    @maxwait(0) // never wait for the (unused) sync input, the beats are driven by the local timer only
+    @interface_coap(name="coap0", address="192.168.1.14")
+    beats = new[n_federates] Beat()
+
+    // star from the conductor to all beats (for startup and clock sync only, no messages are sent)
+    (conductor.sync_out)+ -> beats.sync
+}
+
+/**
+ * Flashes the outputs at every beat.
+ * @param warmup time before the first beat, gives the clock synchronization time to converge
+ * @param period time between two beats
+ * @param flash how long the outputs stay on per beat (must be smaller than period)
+ * @param beats_per_bar every beats_per_bar-th beat is accented (longer flash)
+ */
+reactor Beat(
+    bank_index: int = 0,
+    warmup: time = 10s,
+    period: time = 500ms,
+    flash: time = 100ms,
+    beats_per_bar: int = 4
+) {
+    // only used to connect the federates, never set
+    input sync: void
+    // only connected from the conductor to the beats, never set
+    output sync_out: void
+
+    timer beat(warmup, period)
+    logical action off
+
+    state count: int = 0
+    
+    reaction(startup) {=
+        record_startup(env); // federation startup time, see lf_main.c
+
+        if (!device_is_ready(metronome_led.port) || !device_is_ready(metronome_gpio)) {
+            printf("Metronome: GPIO not ready\n");
+            return;
+        }
+        gpio_pin_configure_dt(&metronome_led, GPIO_OUTPUT_INACTIVE);
+        gpio_pin_configure(metronome_gpio, MARKER_PIN, GPIO_OUTPUT_INACTIVE);
+        if (lamps_init(lh_num_lamps(node_id())) < 0) {
+            printf("Metronome: lamp SPI not ready\n");
+        }
+        lamps_set(false, false);
+        printf("Metronome: %u lamps\n", lamps_count());
+        printf("Metronome: first beat after %lld ms, period %lld ms\n",
+               (long long)(self->warmup / 1000000LL), (long long)(self->period / 1000000LL));
+    =}
+
+    reaction(beat) -> off {=
+        // switch the outputs on as early as possible in the reaction: the edge is the measured event
+        gpio_pin_set_raw(metronome_gpio, MARKER_PIN, 1);
+        gpio_pin_set_dt(&metronome_led, 1);
+        instant_t physical = env->get_physical_time(env);
+
+        bool accent = (self->count % self->beats_per_bar) == 0;
+        lamps_set(true, accent);
+
+        // lag = physical - logical (stored as latency relative to the logical time of the beat)
+        instant_t logical = env->get_logical_time(env);
+        new_measurement(logical, physical, logical);
+
+        // accented beats stay on twice as long
+        lf_schedule(off, accent ? 2 * self->flash : self->flash);
+        self->count++;
+    =}
+
+    reaction(off) {=
+        gpio_pin_set_raw(metronome_gpio, MARKER_PIN, 0);
+        gpio_pin_set_dt(&metronome_led, 0);
+        lamps_set(false, false);
+    =}
+
+    reaction(shutdown) {=
+        record_shutdown(env); // federation shutdown time, see lf_main.c
+
+        gpio_pin_set_raw(metronome_gpio, MARKER_PIN, 0);
+        gpio_pin_set_dt(&metronome_led, 0);
+        lamps_set(false, false);
+        printf("Metronome: %d beats\n", self->count);
+    =}
+}

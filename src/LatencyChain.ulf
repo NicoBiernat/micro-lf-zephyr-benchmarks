@@ -1,21 +1,53 @@
+/**
+ * Latency through a chain of forwarders (open loop). The closed-loop variant, which sends the next
+ * message only after the previous one returned, is LatencyChainClosed.ulf.
+ *
+ * Every period, the source sends its current physical time along the chain
+ *     srcdst -> fwds[0] -> ... -> fwds[n_fwds - 1] -> last -> srcdst
+ * so several messages are in flight at once and the runtime is about N_MEASUREMENTS * period,
+ * independent of the chain length.
+ * - Every forwarder records the one-way latency from the source (this relies on the clock sync).
+ * - The source records the round-trip time on its own clock (no clock sync needed).
+ *
+ * The chain itself uses logical connections with `after 0`: the forwarders only react to their input,
+ * so a message is never late. The last link back to the source is a physical connection: the message is
+ * tagged with its arrival time. A logical link would tag the reply with (almost) the send tag, and since
+ * the source's timer has already advanced past that tag, every reply would be late.
+ *
+ * The period must be larger than the time a forwarder needs per message (a few ms), otherwise the
+ * messages queue up (saturation, see T2.2 in thesis/notes/benchmark-plan.md).
+ */
 preamble {=
     #include "benchmark.h"
 =}
 
-// TODO: look at ThreadRing and maybe implement LatencyChain like that or add ThreadRing separately
-
-@timeout(120s) // TODO: change
+@timeout(120s) // safety net only (counts from the start tag): the source stops the run when new_measurement returns false (~1000 * period + RTT)
 @platform("zephyr")
-federated reactor {
-    @maxwait(0) // do not wait for an input
-    @interface_tcp(name="if1", address="192.168.1.32")
-    srcdst = new SourceAndDestination(delay = 100ms, n_fwds = 1) // SET N HERE AND DOWN THERE
-    
-    @interface_tcp(name="if1", address="192.168.1.33")
-    fwds = new[1] Forwarder() // SET N HERE AND UP THERE
-    
+@logging("INFO")
+federated reactor(n_fwds: int = 1, period: time = 50ms) { // the chain has n_fwds + 1 forwarders
+    @maxwait(0) // do not wait for an input to advance logical time
+    @clock_sync(grandmaster=true)
+    // @interface_tcp(name="if1", address="192.168.1.13")
+    @interface_coap(name="coap0", address="192.168.1.13")
+    srcdst = new SourceAndDestination(period = period)
+
+    // A bank cannot be split, so the last forwarder is a separate instance for the physical link.
+    // @interface_tcp(name="if1", address="192.168.1.14")
+    @interface_coap(name="coap0", address="192.168.1.14")
+    last = new Forwarder()
+
+    // @interface_tcp(name="if1", address="192.168.1.15")
+    @interface_coap(name="coap0", address="192.168.1.15")
+    fwds = new[n_fwds] Forwarder()
+
     // daisy-chain setup:
-    srcdst.out, fwds.out -> fwds.in, srcdst.in after 0 // after 0 prevents stp violations
+    // @buffer(8): after a stall upstream (e.g. a CoAP retransmission), several messages arrive at once.
+    // The default of 1 drops all but the first ("Input buffer ... is full"). 8 covers a stall of 8 periods;
+    // it is cheap here, because every federate has only one input connection.
+    @buffer(8)
+    srcdst.out, fwds.out -> fwds.in, last.in after 0 // after 0 prevents stp violations
+    @buffer(8)
+    last.out ~> srcdst.in // physical: tagged at arrival, never late
 }
 
 reactor Forwarder(bank_index: int = 0) {
@@ -23,6 +55,7 @@ reactor Forwarder(bank_index: int = 0) {
     output out: instant_t
 
     reaction(startup) {=
+        record_startup(env); // federation startup time, see lf_main.c
         printf("Forwarder #%d startup\n", self->bank_index);
     =}
 
@@ -30,65 +63,44 @@ reactor Forwarder(bank_index: int = 0) {
         instant_t phy = env->get_physical_time(env);
         instant_t logic = env->get_logical_time(env);
         new_measurement(logic, phy, in->value); // latency is up to this forwarder
-        // printf("Forwarder #%d received %llu\n", self->bank_index, in->value);
         lf_set(out, in->value);
     =}
 
     reaction(shutdown) {=
+        record_shutdown(env); // federation shutdown time, see lf_main.c
         printf("Forwarder #%d shutdown\n", self->bank_index);
     =}
 }
 
 // Source and Destination in one reactor/federate such that it can correctly measure the latency
 // (otherwise the physical clocks of source and destination might differ)
-reactor SourceAndDestination(delay: time = 100ms, n_fwds: size_t = 1) {
-    logical action next;
+reactor SourceAndDestination(period: time = 50ms) {
+    timer send(0, period)
 
     output out: instant_t
     input in: instant_t
-    
-    reaction(startup) -> next {=
-        printf("LatencyChain: Startup with %d forwarders and delay: %llu\n", self->n_fwds, self->delay);
-        // printf("Waiting 5s for clock-sync to stabilize...");
-        lf_schedule(next, 0);
-    =}
-    
-    reaction(next) -> out {=
-        instant_t phy = env->get_physical_time(env);
-        // printf("SourceAndDestination sending %llu\n", phy);
-        lf_set(out, phy);
+
+    reaction(startup) {=
+        record_startup(env); // federation startup time, see lf_main.c
+        printf("LatencyChain: startup, period %lld ms\n", (long long)(self->period / 1000000LL));
     =}
 
-    reaction(in) -> next {=
+    reaction(send) -> out {=
+        lf_set(out, env->get_physical_time(env));
+    =}
+
+    reaction(in) {=
         instant_t phy = env->get_physical_time(env);
         instant_t logic = env->get_logical_time(env);
-        // printf("SourceAndDestination received %llu\n", in->value);
-        if (!new_measurement(logic, phy, in->value)) {
+        if (!new_measurement(logic, phy, in->value)) { // latency = round-trip time
             printf("Benchmark done!\n");
+            record_shutdown_request(env); // see lf_main.c
             env->request_shutdown(env, 0);
-        } else {
-            lf_schedule(next, self->delay);
         }
     =}
 
     reaction(shutdown) {=
+        record_shutdown(env); // federation shutdown time, see lf_main.c
         printf("SourceAndDestination shutdown\n");
     =}
 }
-
-/*
-Test configurations:
-number of nodes:
-2
-    (15)
-30
-    (45)
-60
-    (75)
-90
-    (105)
-120 (add 2 nodes in lab, we only have 118 working at lighthouse floors 2-13)
-
-delay: should be proportional to the expected latency in order to let logical time catch up with physical latency
-
-*/

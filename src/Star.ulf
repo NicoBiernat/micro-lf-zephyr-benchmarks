@@ -1,0 +1,188 @@
+/**
+ * Fan-out benchmark, modeled after the Lighthouse frame distribution.
+ *
+ * Every period, a sender (the clock-sync grandmaster) sends one chunk of a frame to each of n receivers.
+ * The connection delays every chunk by A (`after`). Each receiver records the one-way latency of every
+ * chunk (physical time at the receiver - physical time when the sender sent it; this relies on the clock
+ * synchronization).
+ *
+ * Every receiver also has a display timer at the logical time of each frame (A + k * period). It makes the
+ * receiver advance logical time on its own, like the Lighthouse that shows a frame at a fixed time. A chunk
+ * that arrives after its display time is late (STP violation): it is processed at a later tag and recorded
+ * with new_tardy. This does not happen if latency + lag + clock-sync error <= A + maxwait.
+ *
+ * - A = 0 (`after 0`): the chunk is tagged one microstep after the display, so it is never late and the
+ *   receiver reacts as soon as it arrives: the recorded latency is the network + runtime latency.
+ * - A > 0: the receiver reacts at logical time A + k * period, so the recorded latency is about
+ *   max(A, network latency) + lag. The number of late chunks shows whether A (+ maxwait) is large enough.
+ *
+ * The chunks are sent one after the other, so receivers later in the bank receive their chunk later.
+ * The benchmark stops as soon as one receiver has recorded N_MEASUREMENTS chunks.
+ *
+ * With replies = true, the benchmark also measures fan-in (aggregation): every receiver answers each chunk
+ * with a reply (`after 0`). All replies to one frame carry the same tag, so the replies that arrive on time
+ * are all present in one invocation of the sender's reply reaction. If all n are on time, the aggregate is
+ * complete and the sender records the round trip (on its own clock, no clock sync needed); otherwise the
+ * aggregate is incomplete (frames - sender measurements) and every late reply is recorded with new_tardy.
+ * The sender's @maxwait W_s decides how long it waits for missing replies: completeness vs. latency of the
+ * aggregate. Note: the sender waits W_s at EVERY tag at which it has an event while a reply input is still
+ * unknown, so W_s also delays every frame; a chunk is only on time if A > W_s + latency. Keep W_s = 0 when
+ * replies = false. The reply connections exist (and use the sender's RAM) also with replies = false.
+ *
+ * With lamps = true, the program is also the Lighthouse demo: the sender fills the chunks with a frame
+ * (a bar that moves down the building by one floor per frame) and every receiver shows its chunk on its
+ * lamps at the display time. A late chunk is then shown one frame late, so the bar tears between rooms.
+ * With lamps = false (benchmark), the chunks stay empty and no lamp is touched; the messages have the
+ * same size in both cases. The sender's room stays dark. The receivers find their windows by their
+ * controller id node_id() (last byte of the IP, see lighthouse_windows.h). The sender assumes that the
+ * receivers' addresses directly follow its own (receiver i has id node_id() + 1 + i), as configured below.
+ */
+preamble {=
+    #include "benchmark.h"
+    #include "lamps.h"
+    #include "lighthouse_windows.h"
+
+    // One chunk of a frame for one receiver: 6 RGB lamps per controller, like in the Lighthouse.
+    // The content is only used with lamps = true.
+    typedef struct {
+        instant_t sent; // physical time when the sender sent the frame
+        uint8_t rgb[6][3];
+    } chunk_t;
+=}
+
+@logging("INFO")
+@timeout(300s) // safety net in case messages are lost
+federated reactor(
+    n_receivers: int = 1,
+    period: time = 100ms,
+    lamps: bool = false,
+    replies: bool = false
+) {
+    @clock_sync(grandmaster=true)
+    @maxwait(0) // config: sender_maxwait (W_s: with replies, how long the sender waits for missing replies; delays every frame, too)
+    @interface_coap(name="coap0", address="192.168.1.13")
+    sender = new Sender(n_receivers = n_receivers, period = period, lamps = lamps)
+
+    @maxwait(0) // config: maxwait (how long a receiver waits for its chunk before it displays without it)
+    @interface_coap(name="coap0", address="192.168.1.14") // must directly follow the sender's address
+    receivers = new[n_receivers] Receiver(period = period, delay = 10ms, lamps = lamps, replies = replies) // config: after
+
+    // A = 10ms. `after` has to be a literal, and the receivers' delay must be equal to it: both lines are marked
+    // with the same key, so build_benchmark.sh (after=...) always sets both.
+    sender.out -> receivers.in after 10ms // config: after
+
+    // fan-in (only used with replies = true)
+    receivers.reply -> sender.reply after 0
+}
+
+reactor Sender(n_receivers: int = 1, period: time = 100ms, lamps: bool = false) {
+    output[n_receivers] out: chunk_t
+    input[n_receivers] reply: instant_t // send time of the frame, echoed by the receivers
+
+    timer frame(0, period)
+
+    reaction(startup) {=
+        record_startup(env); // federation startup time, see lf_main.c
+        printf("Sender startup (%d receivers)\n", self->n_receivers);
+    =}
+
+    reaction(frame) -> out {=
+        instant_t sent = env->get_physical_time(env);
+        int bar_row = (env->get_elapsed_logical_time(env) / self->period) % LH_ROWS; // floor of the bar
+        for (int i = 0; i < self->n_receivers; i++) {
+            chunk_t chunk = {.sent = sent};
+            if (self->lamps) {
+                int id = node_id() + 1 + i; // controller id of receiver i
+                for (int j = 0; j < lh_num_lamps(id); j++) {
+                    if ((lh_start[id] + j) / LH_COLS == bar_row) {
+                        chunk.rgb[j][0] = 255; // orange
+                        chunk.rgb[j][1] = 120;
+                    }
+                }
+            }
+            lf_set(out[i], chunk);
+        }
+    =}
+
+    // Fan-in: the replies to one frame that arrive on time are all present in this one invocation.
+    reaction(reply) {=
+        instant_t logical = env->get_logical_time(env);
+        instant_t physical = env->get_physical_time(env);
+        tag_t tag = env->scheduler->current_tag(env->scheduler);
+        int on_time = 0;
+        instant_t sent = 0;
+        for (int i = 0; i < self->n_receivers; i++) {
+            if (!lf_is_present(reply[i])) continue;
+            tag_t intended = reply[i]->super.intended_tag;
+            if (lf_tag_compare(intended, tag) != 0) {
+                new_tardy(logical, intended.time); // late reply (same check as in the receiver)
+            } else {
+                on_time++;
+                sent = reply[i]->value;
+            }
+        }
+        if (on_time == self->n_receivers) {
+            new_measurement(logical, physical, sent); // complete aggregate: round trip on the sender's clock
+        }
+    =}
+
+    reaction(shutdown) {=
+        record_shutdown(env); // federation shutdown time, see lf_main.c
+        printf("Sender shutdown\n");
+    =}
+}
+
+reactor Receiver(
+    bank_index: int = 0,
+    period: time = 100ms,
+    delay: time = 10ms,
+    lamps: bool = false,
+    replies: bool = false
+) {
+    input in: chunk_t
+    output reply: instant_t
+
+    timer display(delay, period) // the logical time at which each frame is shown
+
+    state chunk: chunk_t // the latest chunk, shown at the next display time
+
+    reaction(startup) {=
+        record_startup(env); // federation startup time, see lf_main.c
+        printf("Receiver #%d startup\n", self->bank_index);
+        if (self->lamps && lamps_init(lh_num_lamps(node_id())) < 0) {
+            printf("Receiver #%d: lamp SPI not ready\n", self->bank_index);
+        }
+    =}
+
+    reaction(in) -> reply {=
+        instant_t logical = env->get_logical_time(env);
+        instant_t physical = env->get_physical_time(env);
+
+        // Without a tardy handler, a late chunk is processed here at a later tag than intended
+        // (often at the same time, one microstep later).
+        tag_t tag = env->scheduler->current_tag(env->scheduler);
+        tag_t intended = in->super.intended_tag;
+        if (lf_tag_compare(intended, tag) != 0) new_tardy(logical, intended.time);
+
+        self->chunk = in->value;
+        if (self->replies) lf_set(reply, in->value.sent);
+        if (!new_measurement(logical, physical, in->value.sent)) { // one-way latency
+            printf("Receiver #%d: benchmark done\n", self->bank_index);
+            record_shutdown_request(env); // see lf_main.c
+            env->request_shutdown(env, 0);
+        }
+    =}
+
+    // Declared after reaction(in), so a chunk that arrives on time is shown at its own display time.
+    reaction(display) {=
+        if (!self->lamps) return;
+        for (int j = 0; j < lamps_count(); j++) {
+            lamp_set_color(j, self->chunk.rgb[j][0], self->chunk.rgb[j][1], self->chunk.rgb[j][2]);
+        }
+    =}
+
+    reaction(shutdown) {=
+        record_shutdown(env); // federation shutdown time, see lf_main.c
+        printf("Receiver #%d shutdown\n", self->bank_index);
+    =}
+}
