@@ -1,3 +1,5 @@
+#include <zephyr/dt-bindings/pinctrl/rpi-pico-rp2040-pinctrl.h>
+
 / {
 	chosen {
 		zephyr,console = &uart0;
@@ -64,4 +66,27 @@
 		};
 
 	};
+};
+
+/* Lamp SPI (SPI1 on GP10-12, see src/lamps.c). The chip selects (GP15, 13, 8, 6, 4, 2) are
+ * controlled manually as GPIOs and the lamp resets (GP22, 14, 9, 7, 5, 3) are only inputs. */
+&pinctrl {
+	spi1_lamps: spi1_lamps {
+		group1 {
+			pinmux = <SPI1_SCK_P10>, <SPI1_TX_P11>;
+			drive-strength = <12>; /* same as linc */
+		};
+
+		group2 {
+			pinmux = <SPI1_RX_P12>;
+			input-enable;
+		};
+	};
+};
+
+&spi1 {
+	clock-frequency = <DT_FREQ_K(500)>;
+	status = "okay";
+	pinctrl-0 = <&spi1_lamps>;
+	pinctrl-names = "default";
 };

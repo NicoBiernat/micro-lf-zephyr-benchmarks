@@ -36,6 +36,7 @@
 #define IS_MAIN_C
 #include "main.h"
 #include "benchmark.h"
+#include "lamps.h"
 
 LOG_MODULE_REGISTER(BENCHMARK);
 

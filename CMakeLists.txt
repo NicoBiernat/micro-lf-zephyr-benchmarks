@@ -95,6 +95,8 @@ else()
   lf_build_generated_code(${LF_MAIN_TARGET} ${CMAKE_CURRENT_SOURCE_DIR}/src-gen/${LF_MAIN}/${FEDERATE} ${CUSTOM_MAIN})
 endif()
 
+# Lighthouse lamp driver (SPI1), usable from all LF programs via #include "lamps.h"
+target_sources(${LF_MAIN_TARGET} PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/lamps.c)
 # Benchmarking code, usable from all LF programs via #include "benchmark.h"
 target_sources(${LF_MAIN_TARGET} PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/benchmark.c)
 # Build id of the configuration (build_benchmark.sh), uploaded with the measurements. Only benchmark.c depends on
