@@ -3,14 +3,14 @@
 # TODO: create venv if not exists
 source .venv/bin/activate
 
-function show_usage_and_exit() {
+function show_usage_and_exit {
     echo "Usage: ./build.sh [-c] ProgramName"
-    echo "-c: enable clean build (removes build and src-gen directories)"
+    echo "-c: clean build (removes build and src-gen directories)"
     echo "Example: src/HelloWorld.ulf -> ./build.sh HelloWorld"
     exit 1
 }
 
-function clean() {
+function clean {
     echo "Removing src-gen, build and bin for clean build"
     rm -rf src-gen/$1
     rm -rf build/$1
@@ -54,11 +54,6 @@ fi
 
 set -e
 
-# manual override
-#LF_MAIN=TestFed
-#FEDERATED=true 
-#CLEAN=true
-
 if [[ -z "${REACTOR_UC_PATH}" ]]; then
     echo "REACTOR_UC_PATH environment variable not set! Defaulting to \"/home/nico/git/master-thesis/reactor-uc\""
     export REACTOR_UC_PATH="/home/nico/git/master-thesis/reactor-uc"
@@ -71,9 +66,11 @@ if [[ $CLEAN = "true" ]]; then
     clean $LF_MAIN
 fi
 
-echo "Creating build directory for $LF_MAIN"
+echo "Creating build and bin directory for $LF_MAIN"
 BUILD_DIR=build/${LF_MAIN}
+BIN_DIR=bin/${LF_MAIN}
 mkdir -p $BUILD_DIR
+mkdir -p $BIN_DIR
 
 echo "Running lfc for $LF_MAIN..."
 time ${REACTOR_UC_PATH}/ulf/bin/ulfc-dev -n src/${LF_MAIN}.ulf -o $PWD --runtime-symlink
@@ -83,56 +80,72 @@ if [[ $FEDERATED = "false" ]]; then
     echo "Building $LF_MAIN..."
     time cmake -B $BUILD_DIR -DLF_MAIN=${LF_MAIN} -DNO_LFC=true
     time cmake --build $BUILD_DIR -j $(nproc)
-    cp build/${LF_MAIN}/zephyr/zephyr.bin bin/${LF_MAIN}.bin
-else
-    echo "Building as FEDERATED"
-    mkdir -p bin/${LF_MAIN}
+    cp ${BUILD_DIR}/zephyr/zephyr.elf ${BIN_DIR}/${LF_MAIN}.elf
+    cp ${BUILD_DIR}/zephyr/zephyr.bin ${BIN_DIR}/${LF_MAIN}.bin
+    cp ${BUILD_DIR}/zephyr/zephyr.hex ${BIN_DIR}/${LF_MAIN}.hex
+    cp ${BUILD_DIR}/zephyr/zephyr.uf2 ${BIN_DIR}/${LF_MAIN}.uf2
+    echo "Successfully built ${LF_MAIN} size: $(du -Ab ${BIN_DIR}/${LF_MAIN}.bin | awk '{print $1}') bytes"
+    exit
 fi
 
-if [[ $FEDERATED = "true" && -z "${LF_PER_FEDERATE_BUILD}" ]]; then
-    # Shared build: configure and build the Zephyr kernel and the reactor-uc runtime once, then only
-    # rebuild the generated code of each federate (copied into federate_src/) and re-link.
-    # Requires all federates to share Kconfig, devicetree and compile definitions.
-    # Set LF_PER_FEDERATE_BUILD=1 to build every federate in its own build directory instead.
-    SHARED_BUILD_DIR=$BUILD_DIR/_shared
-    FED_SRC_DIR=$SHARED_BUILD_DIR/federate_src
-    mkdir -p $FED_SRC_DIR
-    FEDERATES=$(ls src-gen/${LF_MAIN})
-    FIRST_FED=$(echo "$FEDERATES" | head -n1)
-    CONFIGURED="false"
-    for fed in $FEDERATES; do
-        echo "Building ${LF_MAIN}_$fed (shared build)..."
-        # Copy only changed files (by content) and remove files of the previous federate. Without
-        # -t, copied files get a new modification time, so the build system recompiles them.
-        rsync -r --checksum --delete \
-            --exclude reactor-uc --exclude lf_main.c --exclude Include.cmake \
-            --exclude CMakeLists.txt --exclude Makefile --exclude federate.json \
-            src-gen/${LF_MAIN}/${fed}/ $FED_SRC_DIR/
-        if [[ $CONFIGURED = "false" ]]; then
-            time cmake -B $SHARED_BUILD_DIR -G Ninja -DLF_MAIN=${LF_MAIN} -DFEDERATE=${FIRST_FED} \
-                -DLF_SHARED_FEDERATE_BUILD=ON -DNO_LFC=true
-            CONFIGURED="true"
-        fi
-        time cmake --build $SHARED_BUILD_DIR -j $(nproc)
-        ID=$(jq -r .default_interface.ip_address src-gen/${LF_MAIN}/${fed}/federate.json | awk -F. '{print $NF}')
-        FED_BIN_PATH="bin/${LF_MAIN}/${ID}.bin"
-        cp $SHARED_BUILD_DIR/zephyr/zephyr.bin ${FED_BIN_PATH}
-        cp $SHARED_BUILD_DIR/zephyr/zephyr.elf bin/${LF_MAIN}/${ID}.elf
-        echo "Successfully built ${LF_MAIN}_${fed} with ID ${ID} as ${FED_BIN_PATH}, size: $(du -Ab ${FED_BIN_PATH} | awk '{print $1}') bytes"
-    done
-elif [[ $FEDERATED = "true" ]]; then
+function copy_federate_artifacts {
+    FED=$1
+    FED_BUILD_DIR=$2
+    FED_BIN_DIR="${BIN_DIR}/${FED}"
+    mkdir -p $FED_BIN_DIR
+    cp ${FED_BUILD_DIR}/zephyr/zephyr.elf ${FED_BIN_DIR}/${LF_MAIN}_${FED}.elf
+    cp ${FED_BUILD_DIR}/zephyr/zephyr.bin ${FED_BIN_DIR}/${LF_MAIN}_${FED}.bin
+    cp ${FED_BUILD_DIR}/zephyr/zephyr.hex ${FED_BIN_DIR}/${LF_MAIN}_${FED}.hex
+    cp ${FED_BUILD_DIR}/zephyr/zephyr.uf2 ${FED_BIN_DIR}/${LF_MAIN}_${FED}.uf2
+    echo "Successfully built ${LF_MAIN}_${fed}, size: $(du -Ab ${FED_BIN_DIR}/${LF_MAIN}_${FED}.bin | awk '{print $1}') bytes"
+
+    if [[ -n "${OUTPUT_IP_BIN}" ]]; then # requires IP based network channels and ulf to generate federate.json (experimental)
+        # get ip of federate from generated federate.json
+        IP=$(jq -r .default_interface.ip_address src-gen/${LF_MAIN}/${FED}/federate.json)
+        cp ${FED_BIN_DIR}/${LF_MAIN}_${FED}.bin ${BIN_DIR}/${IP}.bin
+    fi
+    if [[ -n "${OUTPUT_ID_BIN}" ]]; then # requires IP based network channels and ulf to generate federate.json (experimental)
+        # get id (last byte of IP) of federate from generated federate.json
+        ID=$(jq -r .default_interface.ip_address src-gen/${LF_MAIN}/${FED}/federate.json | awk -F. '{print $NF}')
+        cp ${FED_BIN_DIR}/${LF_MAIN}_${FED}.bin ${BIN_DIR}/${ID}.bin
+    fi
+}
+
+echo "Building as FEDERATED"
+if [[ -n "${LF_PER_FEDERATE_BUILD}" ]]; then
+    echo "Running per-federate build (slow, recompiles kernel and libraries for every federate)"
     for fed in $(ls src-gen/${LF_MAIN}); do
         echo "Building ${LF_MAIN}_$fed..."
         FED_BUILD_DIR=$BUILD_DIR/${fed}
         time cmake -B $FED_BUILD_DIR -DLF_MAIN=${LF_MAIN} -DFEDERATE=${fed} -DNO_LFC=true
         time cmake --build $FED_BUILD_DIR -j $(nproc)
-        # get id of federate from generated federate.json
-        ID=$(jq -r .default_interface.ip_address src-gen/${LF_MAIN}/${fed}/federate.json | awk -F. '{print $NF}')
-        # TODO: check if ID exists and is in range 1..141
-        FED_BIN_PATH="bin/${LF_MAIN}/${ID}.bin"
-        cp build/${LF_MAIN}/${fed}/zephyr/zephyr.bin ${FED_BIN_PATH}
-        # arm-none-eabi-objcopy -O binary build/${LF_MAIN}/${fed}/zephyr/zephyr.elf ${FED_BIN_PATH}
-
-        echo "Successfully built ${LF_MAIN}_${fed} with ID ${ID} as ${FED_BIN_PATH}, size: $(du -Ab ${FED_BIN_PATH} | awk '{print $1}') bytes"
+        copy_federate_artifacts $fed $FED_BUILD_DIR
     done
+    exit
 fi
+
+# Shared build: configure and build the Zephyr kernel and the reactor-uc runtime once, then only
+# rebuild the generated code of each federate (copied into federate_src/) and re-link.
+# Requires all federates to share Kconfig, devicetree and compile definitions.
+# Set LF_PER_FEDERATE_BUILD=1 to build every federate in its own build directory instead.
+echo "Running shared build (fast, compiles kernel and libraries only once)"
+FED_SRC_DIR=$BUILD_DIR/federate_src
+mkdir -p $FED_SRC_DIR
+FEDERATES=$(ls src-gen/${LF_MAIN})
+CONFIGURED="false"
+for fed in $FEDERATES; do
+    echo "Building ${LF_MAIN}_$fed (shared build)..."
+    # Copy only changed files (by content) and remove files of the previous federate. Without
+    # -t, copied files get a new modification time, so the build system recompiles them.
+    rsync -r --checksum --delete \
+        --exclude reactor-uc --exclude lf_main.c --exclude Include.cmake \
+        --exclude CMakeLists.txt --exclude Makefile --exclude federate.json \
+        src-gen/${LF_MAIN}/${fed}/ $FED_SRC_DIR/
+    if [[ $CONFIGURED = "false" ]]; then
+        time cmake -B $BUILD_DIR -G Ninja -DLF_MAIN=${LF_MAIN} -DFEDERATE=${fed} \
+            -DLF_SHARED_FEDERATE_BUILD=ON -DNO_LFC=true
+        CONFIGURED="true"
+    fi
+    time cmake --build $BUILD_DIR -j $(nproc)
+    copy_federate_artifacts $fed $BUILD_DIR
+done

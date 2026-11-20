@@ -17,6 +17,9 @@ deps/
 
 
 zephyr-tests/
+.lf-monobuild
+bin/
+coredumps/
 
 # build directories of build_benchmark.sh (binaries + build.json per configuration)
 builds/
