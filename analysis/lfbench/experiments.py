@@ -1,0 +1,468 @@
+"""The experiments of the run plan (thesis/notes/benchmark-plan.md) and the report that answers them.
+
+Runs are assigned to an experiment by the tag in build.json (`build_benchmark.sh -e T1.1 ...`); untagged runs by
+their benchmark and parameters (match). Repetitions (T2.4) are runs of the same build, so they have the same tag and
+are pooled with the original runs.
+
+The report (report.md) has one section per experiment: the research question and the expectation from the plan, the
+runs with their key numbers and checks, what the numbers show (findings), the figures restricted to the
+experiment's runs, and the parameters of the experiments that depend on it as build_benchmark.sh commands.
+"""
+
+import math
+from dataclasses import dataclass, field
+from typing import Callable
+
+import numpy as np
+import pandas as pd
+
+from .checks import FAIL, OK, ORDER, WARN, worst
+from .plots.sweeps import CAL, heatmap, sweep_figure
+
+
+def _num(row, key, default=math.nan):
+    v = row.get(key)
+    return default if v is None or pd.isna(v) else float(v)
+
+
+def _true(row, key):
+    v = row.get(key)
+    return isinstance(v, (bool, np.bool_)) and bool(v)
+
+
+def _is(bench, channel="coap"):
+    return lambda r: r.get("benchmark") == bench and r.get("channel") == channel
+
+
+def _period(row, default):
+    return _num(row, "period_ms", default) == default
+
+
+@dataclass
+class Experiment:
+    id: str
+    title: str
+    rq: str
+    expectation: str  # from the run plan
+    match: Callable  # summary row -> bool, for runs without an experiment tag (the first matching experiment wins)
+    sort: list  # columns that identify a run within the experiment (table order)
+    columns: list  # [(summary column, header)] of the key numbers
+    figures: list = field(default_factory=list)  # [(x, figure name of sweeps.SWEEPS[x])] or [("cal", suffix)]
+    expected: tuple = ()  # checks whose WARN is the purpose of the experiment (not counted as a problem)
+    planned: tuple = ()  # planned values of sort[0] (to see what is still missing)
+    compare: tuple = ()  # other experiments whose runs are included (T2.1: the CoAP runs)
+    findings: Callable = None  # (runs, all runs) -> [markdown lines]
+    next: Callable = None  # (runs, all runs) -> [markdown lines]: parameters of dependent experiments
+
+
+METRIC = [("metric_p50_us", "p50 [µs]"), ("metric_p99_us", "p99 [µs]"), ("metric_max_us", "max [µs]")]
+LAG = [("lag_p99_us", "lag p99 [µs]")]
+TARDY = [("tardy_fraction", "tardy / meas.")]
+
+
+# --- formatting
+
+
+def fmt(v):
+    if v is None or (isinstance(v, float) and math.isnan(v)) or v is pd.NA:
+        return "–"
+    if isinstance(v, (bool, np.bool_)):
+        return "yes" if v else "no"
+    if isinstance(v, (int, np.integer)):
+        return str(v)
+    if isinstance(v, (float, np.floating)):
+        if v == math.inf:
+            return "∞"
+        if abs(v) < 1e-9:
+            return "0"
+        return f"{v:.0f}" if abs(v) >= 100 else f"{v:.3g}"
+    return str(v)
+
+
+def literal_us(us, step=100):
+    """An LF time literal for a duration in µs, rounded up to step µs: e.g. 12000 -> 12ms, 12345 -> 12400us."""
+    if us is None or math.isnan(us):
+        return "?"
+    v = max(step, math.ceil(us / step) * step)
+    return f"{v // 1000}ms" if v % 1000 == 0 else f"{v}us"
+
+
+def literal_ms(ms):
+    return literal_us(ms * 1e3)
+
+
+def _largest_n(d):
+    return d.loc[d["n"] == d["n"].max()] if len(d) else d
+
+
+def _q(d, column, how="mean"):
+    return float(getattr(d[column], how)()) if len(d) and column in d else math.nan
+
+
+def _range(d, column, unit="µs"):
+    v = d[column].dropna()
+    if v.empty:
+        return "–"
+    text = fmt(v.min()) if v.min() == v.max() else f"{fmt(v.min())}–{fmt(v.max())}"
+    return f"{text} {unit}" if unit else text
+
+
+# --- findings and next parameters per experiment
+
+
+def t11_findings(d, _):
+    out = []
+    fit = d.dropna(subset=["per_hop_fit_us"]).sort_values("n")
+    if len(fit):
+        out.append(f"Cost per hop (slope of the fitted line): {_range(fit, 'per_hop_fit_us')} over n = "
+                   f"{fmt(fit['n'].min())}…{fmt(fit['n'].max())} forwarders; end-to-end / (n + 1): "
+                   f"{_range(fit, 'per_hop_us')}.")
+    if fit["n"].nunique() >= 2:
+        lo, hi = fit.groupby("n")["per_hop_fit_us"].mean().iloc[[0, -1]]
+        out.append(f"Change of the per-hop cost from the shortest to the longest chain: {(hi - lo) / lo:+.0%} "
+                   "(≈ 0: the cost per hop is constant, the chain scales linearly).")
+    tardy = d[d["tardy_total"] > 0]
+    out.append("No tardy messages, as expected (forwarders are purely reactive)." if tardy.empty else
+               f"Tardy messages in {', '.join(tardy['run'])}: not expected, look at these runs.")
+    return out
+
+
+def t12_findings(d, _):
+    out = []
+    by_n = d.groupby("n")[["metric_p50_us", "metric_p99_us"]].mean()
+    if len(by_n) >= 2:
+        out.append(f"Round trip p50 from {fmt(by_n.iloc[0, 0])} µs (n = {fmt(by_n.index[0])}) to "
+                   f"{fmt(by_n.iloc[-1, 0])} µs (n = {fmt(by_n.index[-1])}), "
+                   f"×{by_n.iloc[-1, 0] / by_n.iloc[0, 0]:.2f}; p99 ×{by_n.iloc[-1, 1] / by_n.iloc[0, 1]:.2f}.")
+    out.append(f"Largest n measured: {fmt(d['n'].max())} (the RAM limit is T1.5).")
+    out.append(f"Tardy inputs per measurement (reordering of pings and pongs without a logical delay, the motivation "
+               f"for T1.7): {_range(d, 'tardy_fraction', '')}.")
+    return out
+
+
+def t12_next(d, _):
+    """T1.7: A ∈ {p50, p99, max} of the one-way latency (RTT/2) at n = max plus the error bound of two workers."""
+    big = _largest_n(d)
+    if big.empty:
+        return []
+    eps = 2 * _q(big, "clock_error_p99_us")
+    a = [_q(big, f"metric_{s}_us") / 2 + eps for s in ("p50", "p99", "max")]
+    if any(math.isnan(v) for v in a):
+        return ["T1.7: needs the round trip and the clock error bound of the largest T1.2 run."]
+    period = max(20_000, 2 * a[-1])
+    return [f"T1.7 (A = RTT/2 + 2 × p99 clock error bound = {fmt(eps)} µs, at n = {fmt(big['n'].max())}; "
+            f"P ≥ 2A):",
+            f"`./build_benchmark.sh -e T1.7 FullyConnected n_workers={fmt(big['n'].max())} "
+            f"after={','.join(dict.fromkeys(literal_us(v) for v in a))} period={literal_us(period, 1000)}`"]
+
+
+def t13_findings(d, _):
+    out = []
+    by_n = d.groupby("n")[["metric_p50_us", "metric_p99_us", "metric_max_us"]].mean()
+    if len(by_n):
+        out.append(f"One-way latency p50 at n = {fmt(by_n.index[0])}: {fmt(by_n.iloc[0, 0])} µs, at n = "
+                   f"{fmt(by_n.index[-1])}: {fmt(by_n.iloc[-1, 0])} µs (p99 {fmt(by_n.iloc[-1, 1])} µs, max "
+                   f"{fmt(by_n.iloc[-1, 2])} µs).")
+    out.append("The sender sends the chunks one after the other: the latency per receiver (latency_per_federate of "
+               "the largest run) should grow with the send position.")
+    out.append(f"Spread of the reception times p99: {_range(d, 'spread_p99_us')}; clock error bound p99: "
+               f"{_range(d, 'clock_error_p99_us')}.")
+    return out
+
+
+def t13_next(d, _):
+    big = _largest_n(d)
+    if big.empty:
+        return []
+    n = fmt(big["n"].max())
+    a = [literal_us(_q(big, f"metric_{s}_us")) for s in ("p50", "p99", "max")]
+    w = literal_us(_q(big, "metric_p99_us"))
+    return [f"T1.4 (A ∈ p50/p99/max of the latency at n = {n}, W ∈ 0/p99):",
+            f"`./build_benchmark.sh -e T1.4 Star n_receivers={n} after={','.join(dict.fromkeys(a))} maxwait=0,{w}`",
+            f"`./build_benchmark.sh -e T1.4 Star n_receivers={n} after={a[0]} maxwait=forever`"]
+
+
+def _smallest_on_time(d, x, where=None):
+    """Smallest value of x whose runs (mean) have no tardy inputs."""
+    d = d if where is None else d[where(d)]
+    on_time = d.groupby(x)["tardy_fraction"].mean()
+    on_time = on_time[on_time == 0]
+    return on_time.index.min() if len(on_time) else math.nan
+
+
+def t14_findings(d, _):
+    out = []
+    w0 = lambda x: x["maxwait_ms"].fillna(0) == 0  # noqa: E731
+    a = _smallest_on_time(d, "after_ms", w0)
+    out.append(f"Smallest A without tardy chunks at W = 0: {fmt(a)} ms." if not math.isnan(a) else
+               "Every A has tardy chunks at W = 0: a larger A is needed (plan: optional A = 2 × max).")
+    for (after, maxwait), g in d.groupby(["after_ms", "maxwait_ms"], dropna=False):
+        out.append(f"A = {fmt(after)} ms, W = {fmt(maxwait)} ms: tardy {fmt(_q(g, 'tardy_fraction'))} per chunk, "
+                   f"lag p99 {fmt(_q(g, 'lag_p99_us'))} µs, latency p50 {fmt(_q(g, 'metric_p50_us'))} µs.")
+    return out
+
+
+def t14_next(d, _):
+    a = _smallest_on_time(d, "after_ms", lambda x: x["maxwait_ms"].fillna(0) == 0)
+    if math.isnan(a):
+        return ["T2.2: needs an A without tardy chunks from T1.4."]
+    n = fmt(d["n"].max())
+    return [f"T2.2 (A = {fmt(a)} ms, the smallest A without tardy chunks at W = 0):",
+            f"`./build_benchmark.sh -e T2.2 Star n_receivers={n} after={literal_ms(a)} maxwait=0 "
+            "period=50ms,33ms,20ms,10ms`"]
+
+
+def t16_findings(d, _):
+    out = []
+    for n, g in d.groupby("n"):
+        out.append(f"n = {fmt(n)}: spread of the beats p50 {fmt(_q(g, 'spread_p50_us'))} µs, p99 "
+                   f"{fmt(_q(g, 'spread_p99_us'))} µs; clock error bound p99 {fmt(_q(g, 'clock_error_p99_us'))} µs "
+                   "per federate (two federates: up to twice that).")
+    out.append("spread.svg of each run: the measured spread against its clock-sync uncertainty band.")
+    return out
+
+
+def t17_findings(d, all_runs):
+    out = []
+    a = _smallest_on_time(d, "after_ms")
+    out.append(f"Smallest A without tardy messages: {fmt(a)} ms." if not math.isnan(a) else
+               "Every A has tardy messages: a larger A is needed (plan: optional A = 2 × max).")
+    t14 = all_runs[all_runs["experiment"] == "T1.4"]
+    a14 = _smallest_on_time(t14, "after_ms", lambda x: x["maxwait_ms"].fillna(0) == 0) if len(t14) else math.nan
+    if not math.isnan(a14) and not math.isnan(a):
+        out.append(f"Star (T1.4): smallest A without tardy chunks at W = 0 is {fmt(a14)} ms. There only the "
+                   "receiver's clock error counts (the sender is the grandmaster), here the errors of both workers.")
+    for after, g in d.groupby("after_ms"):
+        out.append(f"A = {fmt(after)} ms: tardy {fmt(_q(g, 'tardy_fraction'))} per measurement, round trip p50 "
+                   f"{fmt(_q(g, 'metric_p50_us'))} µs (≈ 2A expected), lag p99 {fmt(_q(g, 'lag_p99_us'))} µs.")
+    return out
+
+
+def t21_findings(d, _):
+    out = []
+    for bench, g in d.groupby("benchmark"):
+        p50 = g.pivot_table(index="n", columns="channel", values="metric_p50_us", aggfunc="mean")
+        if {"coap", "tcp"} <= set(p50.columns):
+            both = p50.dropna()
+            if len(both):
+                ratios = ", ".join(f"n = {fmt(n)}: ×{r:.2f}" for n, r in (both["tcp"] / both["coap"]).items())
+                out.append(f"{bench}: TCP / CoAP p50 {ratios}.")
+        largest = g.groupby("channel")["n"].max()
+        out.append(f"{bench}: largest n " + ", ".join(f"{c.upper()} {fmt(v)}" for c, v in largest.items()) + ".")
+    return out
+
+
+def t22_findings(d, _):
+    out = []
+    ok = []
+    for period, g in d.groupby("period_ms"):
+        growth = _q(g, "lag_trend_us_per_s")
+        tardy = _q(g, "tardy_fraction")
+        out.append(f"P = {fmt(period)} ms: tardy {fmt(tardy)} per chunk, lag trend {fmt(growth)} µs/s, lag p99 "
+                   f"{fmt(_q(g, 'lag_p99_us'))} µs.")
+        if tardy == 0 and not (g["saturated"]).any():
+            ok.append(period)
+    out.insert(0, f"Smallest period without tardy chunks and without a growing lag: {fmt(min(ok))} ms "
+                  f"({1000 / min(ok):.0f} frames/s)." if ok else "Every period is saturated.")
+    return out
+
+
+def t23_findings(d, _):
+    out = []
+    ok = d[(d["tardy_fraction"] == 0) & ~d["saturated"]]
+    out.append(f"Largest n without tardy messages and without a growing lag: {fmt(ok['n'].max())}." if len(ok)
+               else "Every n is saturated.")
+    for n, g in d.groupby("n"):
+        out.append(f"n = {fmt(n)}: round trip p50 {fmt(_q(g, 'metric_p50_us'))} µs, p99 "
+                   f"{fmt(_q(g, 'metric_p99_us'))} µs, tardy {fmt(_q(g, 'tardy_fraction'))} per measurement.")
+    return out
+
+
+def t25_findings(d, _):
+    out = []
+    for ws, g in d.groupby("sender_maxwait_ms", dropna=False):
+        out.append(f"W_s = {fmt(ws)} ms: complete aggregates {fmt(_q(g, 'completeness'))} of the frames, late "
+                   f"replies {fmt(_q(g, 'late_reply_fraction'))} per reply, aggregate lag p99 "
+                   f"{fmt(_q(g, 'aggregate_lag_p99_us'))} µs, receivers' latency p50 {fmt(_q(g, 'metric_p50_us'))} "
+                   "µs (≈ A − W_s).")
+    return out
+
+
+def t25_next(d, all_runs):
+    if d.empty:
+        return ["T2.5, first run (W_s = 0):",
+                "`./build_benchmark.sh -e T2.5 Star n_receivers=118 replies=true after=50ms period=100ms "
+                "sender_maxwait=0`"]
+    w0 = d[d["sender_maxwait_ms"].fillna(0) == 0]
+    if w0.empty or d["sender_maxwait_ms"].nunique() > 1:
+        return []
+    s50, s99 = _q(w0, "spread_p50_us"), _q(w0, "spread_p99_us")
+    return [f"T2.5 grid (W_s ∈ p50/p99 of the reply arrival spread, estimated by the spread of the chunk arrivals at "
+            f"the receivers, {fmt(s50)}/{fmt(s99)} µs: the replies are sent on arrival; check the completeness and "
+            "go larger if it stays low):",
+            f"`./build_benchmark.sh -e T2.5 Star n_receivers={fmt(w0['n'].max())} replies=true after=50ms "
+            f"period=100ms sender_maxwait={literal_us(s50)},{literal_us(s99)}`"]
+
+
+EXPERIMENTS = [
+    Experiment("T1.1", "LatencyChain, CoAP: latency vs. hops", "RQ2",
+               "The latency grows linearly with the hops (constant cost per hop); no tardy messages.",
+               _is("LatencyChain"), ["n"],
+               [*METRIC, ("per_hop_us", "e2e/(n+1) [µs]"), ("per_hop_fit_us", "fit [µs/hop]"), *LAG,
+                ("tardy_total", "tardy")],
+               [("n", "metric"), ("n", "per_hop"), ("n", "clock_error")], planned=(1, 15, 30, 60, 90, 119),
+               findings=t11_findings),
+    Experiment("T1.2", "FullyConnected, CoAP, single destination: round trip vs. peers", "RQ1, RQ2",
+               "The round trip grows with n (more peers per federate); tardy inputs are reordering (expected).",
+               lambda r: _is("FullyConnected")(r) and not _true(r, "to_all") and _num(r, "after_ms", 0) == 0,
+               ["n"], [*METRIC, *LAG, *TARDY], [("n", "metric"), ("n", "lag")], expected=("tardy",),
+               planned=(2, 15, 30, 60, 90), findings=t12_findings, next=t12_next),
+    Experiment("T1.3", "Star, CoAP: fan-out", "RQ2, RQ3",
+               "The one-way latency grows with n (sequential sends of the sender); never tardy (A = 0).",
+               lambda r: _is("Star")(r) and not _true(r, "replies") and _num(r, "after_ms", 0) == 0,
+               ["n"], [*METRIC, ("spread_p99_us", "spread p99 [µs]"), ("clock_error_p99_us", "clock err p99 [µs]")],
+               [("n", "metric"), ("n", "spread"), ("n", "clock_error")], planned=(1, 15, 30, 60, 90, 118),
+               findings=t13_findings, next=t13_next),
+    Experiment("T1.4", "CAL trade-off on the star, CoAP", "RQ2",
+               "Larger A: fewer tardy chunks, higher latency; larger W: fewer tardy chunks, higher lag; W = forever: "
+               "no tardy chunks, lag = max(0, latency − A).",
+               lambda r: (_is("Star")(r) and not _true(r, "replies") and _num(r, "after_ms", 0) > 0
+                          and _period(r, 100)),
+               ["after_ms", "maxwait_ms"], [("metric_p50_us", "latency p50 [µs]"), *LAG, *TARDY],
+               [("cal", "tardy"), ("cal", "lag_p99")], expected=("tardy",), findings=t14_findings, next=t14_next),
+    Experiment("T1.6", "Metronome, CoAP: simultaneity without messages", "RQ2",
+               "The spread of the beats is within the clock-sync uncertainty.",
+               _is("Metronome"), ["n"],
+               [("spread_p50_us", "spread p50 [µs]"), ("spread_p99_us", "spread p99 [µs]"),
+                ("clock_error_p99_us", "clock err p99 [µs]"), *LAG],
+               [("n", "spread"), ("n", "clock_error")], planned=(15, 60, 118), findings=t16_findings),
+    Experiment("T1.7", "FullyConnected with a delay A, CoAP: consistency all-to-all", "RQ2",
+               "No tardy messages from A ≈ max on; round trip ≈ 2A.",
+               lambda r: _is("FullyConnected")(r) and not _true(r, "to_all") and _num(r, "after_ms", 0) > 0,
+               ["after_ms"], [*TARDY, ("metric_p50_us", "RTT p50 [µs]"), *LAG],
+               [("after_ms", "tardy"), ("after_ms", "lag")], expected=("tardy",), findings=t17_findings),
+    Experiment("T2.1", "TCP vs. CoAP", "RQ1, RQ2",
+               "TCP: fewer federates fit into RAM (a thread per peer); latency compared at the same n.",
+               lambda r: r.get("channel") == "tcp", ["benchmark", "n"], [*METRIC, *LAG],
+               [("n", "metric"), ("n", "lag")], compare=("T1.1", "T1.2", "T1.3"), findings=t21_findings),
+    Experiment("T2.2", "Saturation of the star: maximum frame rate", "RQ2, RQ3",
+               "Below some period, chunks become tardy or the lag keeps growing.",
+               lambda r: _is("Star")(r) and not _true(r, "replies") and _num(r, "after_ms", 0) > 0,
+               ["period_ms"], [*TARDY, ("lag_trend_us_per_s", "lag trend [µs/s]"), *LAG, ("metric_p99_us", "p99 [µs]")],
+               [("period_ms", "lag"), ("period_ms", "lag_trend")], expected=("tardy", "saturation"),
+               planned=(50, 33, 20, 10), findings=t22_findings),
+    Experiment("T2.3", "FullyConnected, all destinations: stress test", "RQ2",
+               "Messages per round ~ n²: from some n on, the round trip exceeds the period.",
+               lambda r: _is("FullyConnected")(r) and _true(r, "to_all"), ["n"], [*METRIC, *TARDY, *LAG],
+               [("n", "metric"), ("n", "tardy")], expected=("tardy", "saturation"), planned=(2, 10, 20, 30, 45),
+               findings=t23_findings),
+    Experiment("T2.5", "Fan-in on the star (replies)", "RQ2, RQ3",
+               "Larger W_s: more complete aggregates, fewer late replies, higher lag of the aggregate.",
+               lambda r: _is("Star")(r) and _true(r, "replies"), ["sender_maxwait_ms"],
+               [("completeness", "complete"), ("late_reply_fraction", "late / reply"),
+                ("aggregate_lag_p99_us", "agg. lag p99 [µs]"), ("metric_p50_us", "latency p50 [µs]")],
+               [("sender_maxwait_ms", "completeness"), ("sender_maxwait_ms", "aggregate_lag")], expected=("tardy",),
+               findings=t25_findings, next=t25_next),
+]
+BY_ID = {e.id: e for e in EXPERIMENTS}
+
+
+def assign(summary):
+    """The experiment of every run: its tag, else the first experiment whose match accepts it (else empty)."""
+    def experiment(row):
+        tag = row.get("experiment")
+        if isinstance(tag, str) and tag:
+            return tag
+        return next((e.id for e in EXPERIMENTS if e.match(row)), "")
+
+    return summary.apply(experiment, axis=1) if len(summary) else pd.Series(dtype=str)
+
+
+def _status(run, checks, expected):
+    """Worst check of a run, ignoring the checks expected in its experiment; with the problems as text."""
+    c = checks[checks["run"] == run]
+    counted = c[~c["check"].isin(expected)]
+    status = worst(counted["status"])
+    issues = [f"{r.check} {r.status}" for r in counted.itertuples() if r.status != OK]
+    exp = [f"{r.check} (expected)" for r in c.itertuples() if r.check in expected and r.status != OK]
+    return status, ", ".join(issues + exp)
+
+
+def write_report(summary, checks, out, figures):
+    """report.md in out; figures: FigureWriter of out/experiments. summary: with experiment and saturated columns."""
+    per_run = checks.groupby("run")["status"].agg(worst)
+    counts = ", ".join(f"{(per_run == s).sum()} {s}" for s in (OK, WARN, FAIL))
+    lines = ["# Experiment report", "",
+             f"{len(summary)} runs. Run checks: {counts} (details in checks.md; below, deviations that are the "
+             "purpose of an experiment are marked as expected). Statistics after the warm-up; times in µs unless "
+             "noted.", "",
+             "| experiment | RQ | runs | OK / WARN / FAIL | missing (planned) |", "|---|---|---|---|---|"]
+    sections = []
+    for e in EXPERIMENTS:
+        own = summary[summary["experiment"] == e.id]
+        runs = summary[summary["experiment"].isin((e.id, *e.compare))]
+        statuses = [_status(r, checks, e.expected)[0] for r in own["run"]]
+        counts = " / ".join(str(statuses.count(s)) for s in (OK, WARN, FAIL))
+        missing = sorted(set(e.planned) - set(own[e.sort[0]].dropna().astype(float))) if e.planned else []
+        lines.append(f"| {e.id} | {e.rq} | {len(own)} | {counts} | "
+                     f"{', '.join(fmt(m) for m in missing) or '–'} |")
+        sections += _section(e, own, runs, summary, checks, figures)
+    other = summary[~summary["experiment"].isin(BY_ID)]
+    if len(other):
+        sections += ["## Runs of no experiment", "", *(f"- {r.run} ({r.benchmark}, tag {r.experiment or '–'})"
+                                                       for r in other.itertuples()), ""]
+    path = out / "report.md"
+    path.write_text("\n".join(lines + [""] + sections))
+    print(f"  {path}")
+
+
+def _section(e, own, runs, summary, checks, figures):
+    s = [f"## {e.id}: {e.title}", "", f"**{e.rq}.** Expected (plan): {e.expectation}", ""]
+    if e.compare:  # only the benchmarks that the experiment's own runs have (T2.1: those with TCP runs)
+        runs = runs[runs["benchmark"].isin(own["benchmark"])]
+    if runs.empty:
+        s += ["No runs yet.", ""]
+        if e.next:
+            s += ["### Next", "", *e.next(own, summary), ""]
+        return s
+    expected = {r: BY_ID[x].expected if x in BY_ID else () for r, x in zip(runs["run"], runs["experiment"])}
+    table = runs.sort_values(e.sort)
+    cols = [c for c, _ in e.columns]
+    s += ["| run | " + " | ".join(e.sort) + " | " + " | ".join(h for _, h in e.columns) + " | checks |",
+          "|---|" + "---|" * (len(e.sort) + len(e.columns) + 1)]
+    for _, r in table.iterrows():
+        status, issues = _status(r["run"], checks, expected[r["run"]])
+        mark = {OK: "OK", WARN: "**WARN**", FAIL: "**FAIL**"}[status]
+        s.append(f"| {r['run']} | " + " | ".join(fmt(r.get(k)) for k in e.sort) + " | "
+                 + " | ".join(fmt(r.get(c)) for c in cols) + f" | {mark}{': ' + issues if issues else ''} |")
+    s.append("")
+    usable = runs[[_status(r, checks, expected[r])[0] != FAIL for r in runs["run"]]]
+    if len(usable) < len(runs):
+        s += [f"Findings and figures without the {len(runs) - len(usable)} failed runs.", ""]
+    if e.findings:
+        s += ["### Findings", "", *(f"- {f}" for f in e.findings(usable[usable["experiment"] == e.id]
+                                                               if not e.compare else usable, summary)), ""]
+    links = _figures(e, usable, figures)
+    if links:
+        s += ["### Figures", "", *links, ""]
+    if e.next:
+        nxt = e.next(usable[usable["experiment"] == e.id], summary)
+        if nxt:
+            s += ["### Next", "", *nxt, ""]
+    return s
+
+
+def _figures(e, runs, figures):
+    links = []
+    for bench, g in runs.groupby("benchmark"):
+        prefix = f"{e.id}_{bench}" if runs["benchmark"].nunique() > 1 else e.id
+        for x, name in e.figures:
+            file_name = f"{prefix}_{name}_vs_{x}" if x != "cal" else f"{prefix}_cal_{name}"
+            if x == "cal":
+                column, label, number = next((c, lbl, f) for n, c, lbl, f in CAL if n == name)
+                written = heatmap(g, column, label.format(metric=g["metric"].iloc[0]), number, figures, file_name)
+            else:
+                written = sweep_figure(g, x, name, figures, file_name)
+            if written:
+                links.append(f"![{file_name}](experiments/{file_name}.{figures.fmt})")
+    return links
