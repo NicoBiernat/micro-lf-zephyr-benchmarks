@@ -5,6 +5,15 @@
  * if to_all is set. The receiver answers with a pong. The sender records the round-trip time on its own
  * clock, so the measurement does not depend on the clock synchronization.
  *
+ * The time is measured from the start of the round reaction (physical time, carried in the ping and copied
+ * into the pong) until the pong arrives. All pings of a round carry the same start time: the runtime sends
+ * them one after the other after the reaction, so the time includes the sequential sends.
+ * - to_all = false: one pong per round; one measurement per pong (round-trip time).
+ * - to_all = true (stress test): one measurement per round when its last (n-1-th) pong arrives = round
+ *   completion time. A round is incomplete if not all of its pongs have arrived when the next round starts
+ *   (the round does not fit into P); its late pongs are ignored for the measurement (they are usually also
+ *   tardy). The fraction of incomplete rounds shows the saturation (0: every round fits into P).
+ *
  * The connection delays every message by A (`after`). With pings sent at tag kP:
  *     tag kP + A    pings arrive, pongs are sent
  *     tag kP + 2A   pongs arrive
@@ -21,7 +30,8 @@
  * Pings and pongs share one connection per pair of workers (instead of one connection each), which
  * halves the RAM per peer.
  *
- * The benchmark stops as soon as one worker has recorded N_MEASUREMENTS round trips.
+ * The benchmark stops as soon as one worker has recorded N_MEASUREMENTS round trips (to_all = false) or
+ * has started N_MEASUREMENTS rounds and the last one has had its period to complete (to_all = true).
  *
  * @author Hannes Klein
  * @author Felix Wittwer
@@ -40,13 +50,18 @@ preamble {=
 
 @logging("INFO")
 @timeout(300s) // safety net in case messages are lost
-federated reactor(n_workers: int = 2, period: time = 20ms, to_all: bool = false) {
+federated reactor(
+    n_workers: int = 2,
+    warmup: time = 0s,
+    period: time = 50ms,
+    to_all: bool = false
+) {
     // Do NOT annotate the bank with @clock_sync(grandmaster=true): that would make every worker a
     // grandmaster. The first worker is selected automatically.
     @maxwait(0) // config: maxwait (do not wait for all ports; only some are present each tag)
     // @interface_tcp(name="if1", address="192.168.1.13")
     @interface_coap(name="coap0", address="192.168.1.13")
-    workers = new[n_workers] Worker(n_workers = n_workers, period = period, to_all = to_all)
+    workers = new[n_workers] Worker(n_workers = n_workers, warmup = warmup, period = period, to_all = to_all)
 
     // A: `after 0` for the latency runs, e.g. `after 10ms` for the consistency runs (a literal; P >= 2A).
     // @buffer(2): up to two messages can be pending on a connection at once (the pong of one round and the
@@ -55,13 +70,19 @@ federated reactor(n_workers: int = 2, period: time = 20ms, to_all: bool = false)
     workers.out -> interleaved(workers.in) after 0 // config: after
 }
 
-reactor Worker(bank_index: int = 0, n_workers: int = 2, period: time = 20ms, to_all: bool = false) {
+reactor Worker(bank_index: int = 0, n_workers: int = 2, warmup: time = 0s, period: time = 20ms, to_all: bool = false) {
     input[n_workers] in: msg_t
     output[n_workers] out: msg_t
 
-    timer round(0, period)
+    timer round(warmup, period)
 
     state next: int = 1 // round robin: the next ping goes to worker bank_index + next
+
+    // to_all: the current round, identified by its start time (the `sent` of its pings)
+    state rounds: int = 0       // rounds started
+    state round_sent: instant_t = 0
+    state pongs: int = 0        // pongs of the current round received so far
+    state incomplete: int = 0   // rounds whose pongs were not all received before the next round started
 
     reaction(startup) {=
         record_startup(env);
@@ -71,6 +92,17 @@ reactor Worker(bank_index: int = 0, n_workers: int = 2, period: time = 20ms, to_
     reaction(round) -> out {=
         msg_t ping = {.is_ping = true, .sent = env->get_physical_time(env)};
         if (self->to_all) {
+            if (self->rounds > 0 && self->pongs < self->n_workers - 1) self->incomplete++;
+            if (self->rounds == N_MEASUREMENTS) {
+                printf("Worker #%d: benchmark done, %d of %d rounds incomplete\n", self->bank_index, self->incomplete,
+                       self->rounds);
+                record_shutdown_request(env);
+                env->request_shutdown(env, 0);
+                return;
+            }
+            self->rounds++;
+            self->round_sent = ping.sent;
+            self->pongs = 0;
             for (int i = 0; i < self->n_workers; i++) {
                 if (i != self->bank_index) lf_set(out[i], ping);
             }
@@ -96,6 +128,11 @@ reactor Worker(bank_index: int = 0, n_workers: int = 2, period: time = 20ms, to_
             if (msg.is_ping) {
                 msg.is_ping = false;
                 lf_set(out[i], msg); // answer with a pong
+            } else if (self->to_all) {
+                // Pongs of an older round are ignored (that round is already counted as incomplete).
+                if (msg.sent == self->round_sent && ++self->pongs == self->n_workers - 1) {
+                    new_measurement(logical, physical, msg.sent); // latency = round completion time
+                }
             } else if (!new_measurement(logical, physical, msg.sent)) { // latency = round-trip time
                 printf("Worker #%d: benchmark done\n", self->bank_index);
                 record_shutdown_request(env);
@@ -106,6 +143,11 @@ reactor Worker(bank_index: int = 0, n_workers: int = 2, period: time = 20ms, to_
 
     reaction(shutdown) {=
         record_shutdown(env); // federation shutdown time, see lf_main.c
-        printf("Worker #%d shutdown\n", self->bank_index);
+        if (self->to_all) {
+            printf("Worker #%d shutdown, %d of %d rounds incomplete\n", self->bank_index, self->incomplete,
+                   self->rounds);
+        } else {
+            printf("Worker #%d shutdown\n", self->bank_index);
+        }
     =}
 }
