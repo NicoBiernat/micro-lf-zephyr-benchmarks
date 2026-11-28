@@ -30,3 +30,5 @@ builds/
 results/
 logs/
 ping-results/
+log-collector/log-collector
+metrics-collector/metrics-collector
