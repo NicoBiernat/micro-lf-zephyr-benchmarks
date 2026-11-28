@@ -44,7 +44,7 @@ LOG_MODULE_REGISTER(BENCHMARK);
 // #include "benchmark.c"
 
 // TODO: temporarily reduced timeout for testing
-static const uint32_t TIMEOUT_SEC = 150; // 600s = 10 min
+static const uint32_t TIMEOUT_SEC = 600; // 600s = 10 min
 
 #if defined(CONFIG_COAP)
 #include <zephyr/net/coap.h>
@@ -185,7 +185,7 @@ static int init_watchdog() {
         return -1;
     }
 
-    if (0 > task_wdt_init(NULL /* no hardware fallback */)) {
+    if (0 > task_wdt_init(wdt)) {
         printf("Task Watchdog init failed!\n");
         return -1;
     }
