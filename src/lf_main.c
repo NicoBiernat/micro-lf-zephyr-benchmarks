@@ -52,9 +52,14 @@ static const uint32_t TIMEOUT_SEC = 150; // 600s = 10 min
 // default of 2 s (Kconfig allows >= 1 s only) is meant for unknown networks. On the Lighthouse LAN, one hop of
 // LatencyChain (one-way, incl. LF processing) took 5 ms median and 12.4 ms at most, so a request/ACK round trip
 // stays below ~25 ms. 30 ms (randomized to 30..45 ms) is above that, and a lost message costs 30..45 ms instead of
-// 2..3 s. A peer is declared lost after 5 transmissions (31..46.5 x the timeout = 0.9..1.4 s).
-// Raise it if retransmissions show up although no packets are lost (e.g. with many messages arriving at once).
-#define COAP_ACK_TIMEOUT_MS 30
+// 2..3 s. A peer is declared lost after 5 transmissions (31..46.5 x the timeout).
+// But a hub that many peers talk to at once answers much later: the Metronome conductor (118 peers) handled ~130
+// requests/s (~2 ms CPU each), so with 30 ms the beats sent every message 3.4 times on average (2.4 retransmissions)
+// and tripled the hub's load. 100 ms (randomized to 100..150 ms) covers a queue of ~50 requests at the hub; a lost
+// message costs 100..150 ms, a peer is declared lost after 3.1..4.7 s. Override with -DCOAP_ACK_TIMEOUT_MS=<ms>.
+#ifndef COAP_ACK_TIMEOUT_MS
+#define COAP_ACK_TIMEOUT_MS 100
+#endif
 
 static void init_coap_transmission_parameters(void) {
     struct coap_transmission_parameters params = coap_get_transmission_parameters();

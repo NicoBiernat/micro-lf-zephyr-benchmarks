@@ -112,9 +112,9 @@ if (DEFINED BENCHMARK_BUILD_ID)
                               COMPILE_DEFINITIONS BENCHMARK_BUILD_ID=${BENCHMARK_BUILD_ID}u)
 endif()
 
-# CoAP channel: /connect and /disconnect get a longer ACK timeout than /message (COAP_ACK_TIMEOUT_MS = 30 ms in
-# lf_main.c). The first exchange with a peer includes ARP resolution and may hit a peer that is still booting; with
-# 30 ms and one retransmission, a /connect had at most ~75 ms and timed out (-116) on every federate.
+# CoAP channel: /connect and /disconnect get a longer ACK timeout than /message (COAP_ACK_TIMEOUT_MS in lf_main.c,
+# 30 ms at the time). The first exchange with a peer includes ARP resolution and may hit a peer that is still booting;
+# with 30 ms and one retransmission, a /connect had at most ~75 ms and timed out (-116) on every federate.
 if (TARGET reactor-uc)
   target_compile_definitions(reactor-uc PUBLIC COAP_UDP_IP_CHANNEL_CONNECT_ACK_TIMEOUT_MS=500)
   # Largest serialized FederateMessage the apps send (payloads up to ~64 B; all apps here send <= 32 B). Every send
