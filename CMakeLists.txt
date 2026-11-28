@@ -3,6 +3,7 @@ cmake_minimum_required(VERSION 3.20.0)
 set(PLATFORM "ZEPHYR" CACHE STRING "Platform to target")
 set(BOARD "w5500_evb_pico")
 set(CUSTOM_MAIN ${CMAKE_CURRENT_SOURCE_DIR}/src/lf_main.c)
+set(COAP_SEND_QUEUE_SIZE 1) # TODO: remove for any benchmark other than FullyConnected with > ~78 workers
 add_compile_options(-fstack-usage)
 
 if (NOT DEFINED LF_MAIN)
