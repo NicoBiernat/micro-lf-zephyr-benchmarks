@@ -1,0 +1,22 @@
+diff --git a/drivers/ethernet/eth_w5500.c b/drivers/ethernet/eth_w5500.c
+index e405832721d..1bf4abd5e8a 100644
+--- a/drivers/ethernet/eth_w5500.c
++++ b/drivers/ethernet/eth_w5500.c
+@@ -233,7 +233,17 @@ static void w5500_rx(const struct device *dev)
+ 	pkt = net_pkt_rx_alloc_with_buffer(ctx->iface, rx_len, NET_AF_UNSPEC, 0,
+ 					   K_MSEC(CONFIG_ETH_W5500_TIMEOUT));
+ 	if (!pkt) {
++		/* LOCAL PATCH (lf-zephyr-uc-template/patches/zephyr-w5500-rx-drop-on-alloc-failure.patch):
++		 * drop the frame instead of leaving it in the W5500's RX buffer. The interrupt has
++		 * already been cleared by w5500_thread, and the W5500 raises RECV again only after a
++		 * RECV command. Returning without one left the remaining frames unread forever: RX
++		 * stopped for good after a single allocation failure (TX kept working).
++		 */
++		LOG_DBG("No RX packet available, dropping frame of %u bytes", rx_len);
+ 		eth_stats_update_errors_rx(ctx->iface);
++		sys_put_be16(off + 2 + rx_len, tmp);
++		w5500_spi_write(dev, W5500_S0_RX_RD, tmp, 2);
++		w5500_command(dev, S0_CR_RECV);
+ 		return;
+ 	}
+ 
