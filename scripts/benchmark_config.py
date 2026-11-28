@@ -266,7 +266,16 @@ def kconfig(args):
             f"CONFIG_MAX_PTHREAD_COND_COUNT={p + 4}",
             f"CONFIG_NET_MAX_CONTEXTS={2 * p + 4}",  # listening + accepted socket per channel, upload, spare
             f"CONFIG_NET_MAX_CONN={2 * p + 6}",
-            f"CONFIG_ZVFS_OPEN_MAX={2 * p + 6}",
+            # File descriptors: a server channel holds 4 (listening socket, accepted socket, both ends of its
+            # "send_failed" socketpair), a client channel 3. Plus stdin/stdout/stderr (POSIX_DEVICE_IO), 2 eventfds,
+            # the CoAP server socket, the sockets service, the upload socket and spare. With 2 per channel, the
+            # sender of an 8-receiver star ran out of fds (accept() failed with ENFILE) and reset.
+            f"CONFIG_ZVFS_OPEN_MAX={4 * p + 10}",
+            # One socketpair per channel, statically allocated (148 B per end). The default (NET_SOCKETPAIR_HEAP)
+            # takes them from the system heap, which only has room for about two (868 B), so a federate with more
+            # than 2 TCP channels failed to create them.
+            "CONFIG_NET_SOCKETPAIR_STATIC=y",
+            f"CONFIG_NET_SOCKETPAIR_MAX={p + 2}",
             # Zephyr keeps a connection's unacked data in TX buffers (send window MAX(TX_COUNT*DATA_SIZE/3,
             # NET_IPV6_MTU) = 1280 B = 10 of prj.conf's 16 buffers) and copies every segment (up to 536 B with the
             # IPv4 MTU of 576) into new TX buffers. With 16 buffers (and the log backend's UDP packets) the copy never
