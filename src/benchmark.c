@@ -7,6 +7,10 @@
 #include <zephyr/net/coap.h>
 #endif
 
+#include <string.h>
+#include <zephyr/kernel.h>
+#include <zephyr/sys/atomic.h>
+
 #include "benchmark.h"
 #if defined(FEDERATED)
 // Not included by reactor-uc.h; only federated programs synchronize clocks.
@@ -55,6 +59,10 @@ void record_lf_start_time(void) {
 static instant_t startup_record[STARTUP_RECORD_LEN];
 static bool startup_recorded = false;
 
+// CPU snapshots of the runtime record (see RuntimeRecord below).
+static void runtime_record_startup(void);
+static void runtime_record_shutdown(void);
+
 void record_startup(Environment *env) {
     if (startup_recorded) {
         return; // only the first startup reaction of the federate counts
@@ -66,6 +74,7 @@ void record_startup(Environment *env) {
     startup_record[2] = startup_physical;
     startup_record[3] = env->get_logical_time(env);
     startup_recorded = true;
+    runtime_record_startup();
 }
 
 void print_startup_record(void) {
@@ -123,6 +132,7 @@ void record_shutdown(Environment *env) {
     shutdown_record[2] = tag.time;
     shutdown_record[3] = tag.microstep;
     shutdown_recorded = true;
+    runtime_record_shutdown();
 }
 
 void print_shutdown_record(void) {
@@ -301,6 +311,225 @@ void print_measurements() {
         printf("Clock sync #%u: result=%u offset=%lld rtt=%d correction=%d synced=%lld", (unsigned)r->sequence_number,
                (unsigned)r->result, (long long)r->offset, (int)r->rtt, (int)r->correction, (long long)r->synced_time);
     }
+}
+
+// Runtime summary: one fixed-size record per federate (RuntimeRecord, 264 bytes, plus 80 bytes for the CPU snapshot at
+// startup), independent of the number of neighbors. It shows what the log shows during the dry runs, also when
+// logging is off:
+//   events:       how often reactor-uc reported each RuntimeEvent (dropped messages and events, startup milestones),
+//                 counted by lf_runtime_event_observed below
+//   milestone_hw: raw platform time of the startup milestones (connected, handshake completed, start time
+//                 negotiated), same clock as boot_hw in the startup record, NEVER if not reached
+//   cycles:       CPU cycles per thread group between the startup and the shutdown reaction (Zephyr's thread
+//                 runtime statistics); cycles_all is the total of the CPU in that interval (idle included)
+//   stack_used:   highest stack use per thread group (bytes, the largest of the group's threads)
+//   coap:         CoapUdpIpChannel_get_total_stats at the upload (all CoAP channels together, 0 without CoAP)
+//   net:          Zephyr network statistics at the upload (0 without CONFIG_NET_STATISTICS_USER_API)
+// Needs CONFIG_THREAD_RUNTIME_STATS, CONFIG_THREAD_MONITOR, CONFIG_THREAD_STACK_INFO, CONFIG_INIT_STACKS and
+// CONFIG_THREAD_NAME (see prj.conf); without them, cycles and stack_used stay 0.
+#define RUNTIME_RECORD_VERSION 1
+#define RUNTIME_RECORD_MAGIC 0x31544e52u // "RNT1" little-endian, ends the TCP upload if the runtime record is sent
+#define RUNTIME_RECORD_EVENTS 12
+#define RUNTIME_RECORD_MILESTONES 3
+#define RUNTIME_RECORD_COAP 10
+#define RUNTIME_RECORD_NET 7
+
+// Thread groups, by thread name (see runtime_thread_group). The metrics-collector names the columns in this order.
+enum {
+    THREAD_GROUP_MAIN,        // "main": the reactor-uc runtime (scheduler, reactions, coordination protocols)
+    THREAD_GROUP_IDLE,        // "idle"
+    THREAD_GROUP_LOGGING,     // "logging": deferred log processing (incl. the network log backend)
+    THREAD_GROUP_NET_RX,      // "rx_q[...]": network RX queue
+    THREAD_GROUP_NET_TX,      // "tx_q[...]": network TX queue
+    THREAD_GROUP_ETH,         // "eth_...": Ethernet driver (W5500)
+    THREAD_GROUP_COAP_SERVER, // "coap_server...": Zephyr's CoAP server (incoming CoAP requests)
+    THREAD_GROUP_COAP_CLIENT, // "lf_coap_client": client thread of the CoAP channel (ACKs, retransmissions)
+    THREAD_GROUP_OTHER,       // every other thread (system work queue, net_mgmt, TCP channel workers, monitors)
+    THREAD_GROUPS,
+};
+
+typedef struct {
+    uint32_t version;                                  // RUNTIME_RECORD_VERSION
+    uint32_t num_events;                               // RUNTIME_RECORD_EVENTS
+    uint32_t events[RUNTIME_RECORD_EVENTS];            // count per RuntimeEvent
+    int64_t milestone_hw[RUNTIME_RECORD_MILESTONES];   // connected, handshake completed, start time negotiated
+    uint64_t cycles_all;                               // CPU cycles from startup to shutdown, idle included
+    uint64_t cycles[THREAD_GROUPS];                    // CPU cycles per thread group from startup to shutdown
+    uint32_t stack_used[THREAD_GROUPS];                // highest stack use per thread group (bytes)
+    uint32_t coap[RUNTIME_RECORD_COAP];                // CoapUdpIpChannelTotalStats, in the order of the struct
+    uint32_t net[RUNTIME_RECORD_NET];                  // ipv4 recv/drop, udp recv/drop, tcp recv/drop, processing_error
+} RuntimeRecord;
+_Static_assert(sizeof(RuntimeRecord) == 264, "RuntimeRecord must be 264 bytes (see metrics-collector)");
+_Static_assert(RUNTIME_RECORD_EVENTS == RUNTIME_EVENT_COUNT, "update RuntimeRecord and the metrics-collector");
+
+static RuntimeRecord runtime_record = {
+    .milestone_hw = {NEVER, NEVER, NEVER},
+};
+static atomic_t runtime_events[RUNTIME_RECORD_EVENTS];
+static uint64_t runtime_cycles_at_startup[THREAD_GROUPS];
+static uint64_t runtime_cycles_all_at_startup;
+static bool runtime_cycles_recorded = false;
+
+// Overrides the weak hook of reactor-uc. Called from the runtime and from the network channels' threads, so it only
+// counts (atomically) and reads the clock.
+void lf_runtime_event_observed(Environment *env, RuntimeEvent event) {
+    (void)env;
+    if ((unsigned)event >= RUNTIME_RECORD_EVENTS) {
+        return;
+    }
+    atomic_inc(&runtime_events[event]);
+    if (event >= RUNTIME_EVENT_STARTUP_CONNECTED) {
+        size_t i = event - RUNTIME_EVENT_STARTUP_CONNECTED;
+        if (i < RUNTIME_RECORD_MILESTONES && runtime_record.milestone_hw[i] == NEVER) {
+            runtime_record.milestone_hw[i] = PlatformZephyr_get_physical_time(NULL);
+        }
+    }
+}
+
+#if defined(CONFIG_THREAD_RUNTIME_STATS) && defined(CONFIG_THREAD_MONITOR) && defined(CONFIG_THREAD_NAME)
+#define RUNTIME_THREAD_STATS 1
+
+static bool name_starts_with(const char *name, const char *prefix) {
+    return strncmp(name, prefix, strlen(prefix)) == 0;
+}
+
+static int runtime_thread_group(const struct k_thread *thread) {
+    const char *name = k_thread_name_get((k_tid_t)thread);
+    if (name == NULL) {
+        return THREAD_GROUP_OTHER;
+    }
+    if (strcmp(name, "main") == 0) {
+        return THREAD_GROUP_MAIN;
+    }
+    if (strcmp(name, "idle") == 0) {
+        return THREAD_GROUP_IDLE;
+    }
+    if (strcmp(name, "logging") == 0) {
+        return THREAD_GROUP_LOGGING;
+    }
+    if (name_starts_with(name, "rx_q")) {
+        return THREAD_GROUP_NET_RX;
+    }
+    if (name_starts_with(name, "tx_q")) {
+        return THREAD_GROUP_NET_TX;
+    }
+    if (name_starts_with(name, "eth_")) {
+        return THREAD_GROUP_ETH;
+    }
+    if (name_starts_with(name, "coap_server")) {
+        return THREAD_GROUP_COAP_SERVER;
+    }
+    if (strcmp(name, "lf_coap_client") == 0) {
+        return THREAD_GROUP_COAP_CLIENT;
+    }
+    return THREAD_GROUP_OTHER;
+}
+
+static void runtime_add_thread_cycles(const struct k_thread *thread, void *user_data) {
+    uint64_t *cycles = (uint64_t *)user_data;
+    k_thread_runtime_stats_t stats;
+    if (k_thread_runtime_stats_get((k_tid_t)thread, &stats) == 0) {
+        cycles[runtime_thread_group(thread)] += stats.execution_cycles;
+    }
+}
+
+/** CPU cycles per thread group since boot, and of the whole CPU (idle included). */
+static void runtime_read_cycles(uint64_t cycles[THREAD_GROUPS], uint64_t *cycles_all) {
+    memset(cycles, 0, THREAD_GROUPS * sizeof(uint64_t));
+    k_thread_foreach(runtime_add_thread_cycles, cycles);
+    k_thread_runtime_stats_t all;
+    *cycles_all = k_thread_runtime_stats_all_get(&all) == 0 ? all.execution_cycles : 0;
+}
+
+#if defined(CONFIG_THREAD_STACK_INFO) && defined(CONFIG_INIT_STACKS)
+static void runtime_add_thread_stack(const struct k_thread *thread, void *user_data) {
+    uint32_t *stack_used = (uint32_t *)user_data;
+    size_t unused;
+    if (k_thread_stack_space_get(thread, &unused) == 0) {
+        uint32_t used = (uint32_t)(thread->stack_info.size - unused);
+        int group = runtime_thread_group(thread);
+        if (used > stack_used[group]) {
+            stack_used[group] = used;
+        }
+    }
+}
+#endif
+#endif
+
+/** Called in record_startup: start of the CPU interval. */
+static void runtime_record_startup(void) {
+#if defined(RUNTIME_THREAD_STATS)
+    runtime_read_cycles(runtime_cycles_at_startup, &runtime_cycles_all_at_startup);
+#endif
+}
+
+/** Called in record_shutdown: CPU cycles from the startup reaction to the shutdown reaction. */
+static void runtime_record_shutdown(void) {
+#if defined(RUNTIME_THREAD_STATS)
+    uint64_t cycles[THREAD_GROUPS];
+    uint64_t cycles_all;
+    runtime_read_cycles(cycles, &cycles_all);
+    for (int i = 0; i < THREAD_GROUPS; i++) {
+        runtime_record.cycles[i] = cycles[i] - runtime_cycles_at_startup[i];
+    }
+    runtime_record.cycles_all = cycles_all - runtime_cycles_all_at_startup;
+    runtime_cycles_recorded = true;
+#endif
+}
+
+#if defined(CONFIG_COAP)
+#include "reactor-uc/platform/zephyr/coap_udp_ip_channel.h"
+// Weak: only linked if the federate uses a CoAP channel.
+void CoapUdpIpChannel_get_total_stats(CoapUdpIpChannelTotalStats *stats) __attribute__((weak));
+#endif
+#if defined(CONFIG_NET_STATISTICS_USER_API)
+#include <zephyr/net/net_stats.h>
+#endif
+
+/** Fill in the counters that are read at the end (events, stacks, CoAP, network) before the upload. */
+static void runtime_record_finish(void) {
+    runtime_record.version = RUNTIME_RECORD_VERSION;
+    runtime_record.num_events = RUNTIME_RECORD_EVENTS;
+    for (int i = 0; i < RUNTIME_RECORD_EVENTS; i++) {
+        runtime_record.events[i] = (uint32_t)atomic_get(&runtime_events[i]);
+    }
+#if defined(RUNTIME_THREAD_STATS) && defined(CONFIG_THREAD_STACK_INFO) && defined(CONFIG_INIT_STACKS)
+    memset(runtime_record.stack_used, 0, sizeof(runtime_record.stack_used));
+    k_thread_foreach(runtime_add_thread_stack, runtime_record.stack_used);
+#endif
+#if defined(CONFIG_COAP)
+    if (CoapUdpIpChannel_get_total_stats != NULL) {
+        CoapUdpIpChannelTotalStats coap;
+        _Static_assert(sizeof(coap) == RUNTIME_RECORD_COAP * sizeof(uint32_t), "update RuntimeRecord.coap");
+        CoapUdpIpChannel_get_total_stats(&coap);
+        memcpy(runtime_record.coap, &coap, sizeof(coap));
+    }
+#endif
+#if defined(CONFIG_NET_STATISTICS_USER_API)
+    struct net_stats st;
+    if (net_mgmt(NET_REQUEST_STATS_GET_ALL, NULL, &st, sizeof(st)) == 0) {
+        runtime_record.net[0] = st.ipv4.recv;
+        runtime_record.net[1] = st.ipv4.drop;
+        runtime_record.net[2] = st.udp.recv;
+        runtime_record.net[3] = st.udp.drop;
+#if defined(CONFIG_NET_STATISTICS_TCP)
+        runtime_record.net[4] = st.tcp.recv;
+        runtime_record.net[5] = st.tcp.drop;
+#endif
+        runtime_record.net[6] = st.processing_error;
+    }
+#endif
+}
+
+static void print_runtime_record(void) {
+    const RuntimeRecord *r = &runtime_record;
+    printf("Runtime events:");
+    for (int i = 0; i < RUNTIME_RECORD_EVENTS; i++) {
+        printf(" %u", (unsigned)r->events[i]);
+    }
+    printf("\nRuntime: milestones hw %lld %lld %lld; cycles all %llu (%s)\n", (long long)r->milestone_hw[0],
+           (long long)r->milestone_hw[1], (long long)r->milestone_hw[2], (unsigned long long)r->cycles_all,
+           runtime_cycles_recorded ? "startup to shutdown" : "not recorded");
 }
 
 // The measurements are uploaded to the metrics-collector at COLLECTOR_IP after the benchmark: via TCP if TCP
@@ -483,6 +712,7 @@ static bool upload_measurements(const struct sockaddr *collector, size_t len) {
                                                sizeof(startup_record))) &&
               (!shutdown_recorded || send_chunk(collector, "m/shutdown", (const uint8_t *)shutdown_record,
                                                 sizeof(shutdown_record))) &&
+              send_chunk(collector, "m/runtime", (const uint8_t *)&runtime_record, sizeof(runtime_record)) &&
               send_chunk(collector, path, NULL, 0);
     zsock_close(upload_sock);
     return ok;
@@ -494,7 +724,9 @@ static bool upload_measurements(const struct sockaddr *collector, size_t len) {
 // <clock-sync rounds: uint32> <stored: uint32> <records: stored x ClockSyncRecord>
 // [<startup record: STARTUP_RECORD_LEN x int64>] (only if recorded)
 // [<shutdown record: SHUTDOWN_RECORD_LEN x int64>] (only if recorded)
-// The collector tells the optional records apart by the number of remaining bytes (32, 56 or 88).
+// <runtime record: 264 bytes> <its length: uint32> <RUNTIME_RECORD_MAGIC: uint32>
+// The collector strips the runtime record (recognized by the magic number) first and then tells the optional records
+// apart by the number of remaining bytes (32, 56 or 88).
 #define COLLECTOR_PORT 1234
 
 // Bytes of the upload sent so far, and whether a stall (no free network buffer) was already reported.
@@ -553,6 +785,10 @@ static bool upload_measurements(const struct sockaddr *collector, size_t len) {
     uint32_t tardy_n = sys_cpu_to_le32((uint32_t)tardy_stored());
     uint32_t cs_total = sys_cpu_to_le32(clock_sync_rounds);
     uint32_t cs_n = sys_cpu_to_le32((uint32_t)clock_sync_stored());
+    // The runtime record is appended last, followed by its length and a magic number, so that the collector can
+    // tell it apart from the optional startup and shutdown records (and accepts uploads without it).
+    const uint32_t runtime_footer[2] = {sys_cpu_to_le32((uint32_t)sizeof(runtime_record)),
+                                        sys_cpu_to_le32(RUNTIME_RECORD_MAGIC)};
     bool ok = send_all(sock, &build_id, sizeof(build_id)) && send_all(sock, &count, sizeof(count)) &&
               send_all(sock, logical, len) &&
               send_all(sock, physical, len) && send_all(sock, latencies, len) &&
@@ -561,7 +797,9 @@ static bool upload_measurements(const struct sockaddr *collector, size_t len) {
               send_all(sock, &cs_total, sizeof(cs_total)) && send_all(sock, &cs_n, sizeof(cs_n)) &&
               send_all(sock, clock_sync_records, clock_sync_stored() * sizeof(ClockSyncRecord)) &&
               (!startup_recorded || send_all(sock, startup_record, sizeof(startup_record))) &&
-              (!shutdown_recorded || send_all(sock, shutdown_record, sizeof(shutdown_record)));
+              (!shutdown_recorded || send_all(sock, shutdown_record, sizeof(shutdown_record))) &&
+              send_all(sock, &runtime_record, sizeof(runtime_record)) &&
+              send_all(sock, &runtime_footer, sizeof(runtime_footer));
     zsock_shutdown(sock, ZSOCK_SHUT_RDWR);
     zsock_close(sock);
     return ok;
@@ -570,6 +808,8 @@ static bool upload_measurements(const struct sockaddr *collector, size_t len) {
 
 void send_measurements() {
     clock_sync_records_in_order();
+    runtime_record_finish();
+    print_runtime_record();
 #if defined(UPLOAD_TRANSPORT)
     struct sockaddr_in collector = {0};
     collector.sin_family = AF_INET;
