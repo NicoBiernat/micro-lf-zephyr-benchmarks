@@ -12,6 +12,7 @@
  * - GPIO MARKER_PIN (GP28, not used by the Lighthouse hardware), for measuring the true skew between
  *   boards with a logic analyzer (rising edge = beat)
  * - all lamps of the controller (src/lamps.c): white on accented beats, orange otherwise
+ *   (only if the parameter lamps is true: false for benchmark runs, true for the demo)
  *
  * Every federate also records (logical time, physical time) for each beat. The lag
  * (physical - logical) is uploaded to the metrics-collector after the program ended, so the spread of
@@ -50,15 +51,15 @@ preamble {=
 
 @logging("INFO")
 @timeout(80s) // 10 s warmup + 140 beats of 500 ms (all parameters are set in Beat below)
-federated reactor(n_federates: int = 1) {
+federated reactor(n_federates: int = 1, lamps: bool = false) {
 
     @clock_sync(grandmaster=true)
     @interface_coap(name="coap0", address="192.168.1.13")
-    conductor = new Beat()
+    conductor = new Beat(lamps = lamps)
 
     @maxwait(0) // never wait for the (unused) sync input, the beats are driven by the local timer only
     @interface_coap(name="coap0", address="192.168.1.14")
-    beats = new[n_federates] Beat()
+    beats = new[n_federates] Beat(lamps = lamps)
 
     // star from the conductor to all beats (for startup and clock sync only, no messages are sent)
     (conductor.sync_out)+ -> beats.sync
@@ -70,13 +71,15 @@ federated reactor(n_federates: int = 1) {
  * @param period time between two beats
  * @param flash how long the outputs stay on per beat (must be smaller than period)
  * @param beats_per_bar every beats_per_bar-th beat is accented (longer flash)
+ * @param lamps whether the lamps flash too (the LED and the marker pin always do)
  */
 reactor Beat(
     bank_index: int = 0,
-    warmup: time = 10s,
+    warmup: time = 0s,
     period: time = 500ms,
     flash: time = 100ms,
-    beats_per_bar: int = 4
+    beats_per_bar: int = 4,
+    lamps: bool = false
 ) {
     // only used to connect the federates, never set
     input sync: void
@@ -97,11 +100,15 @@ reactor Beat(
         }
         gpio_pin_configure_dt(&metronome_led, GPIO_OUTPUT_INACTIVE);
         gpio_pin_configure(metronome_gpio, MARKER_PIN, GPIO_OUTPUT_INACTIVE);
-        if (lamps_init(lh_num_lamps(node_id())) < 0) {
-            printf("Metronome: lamp SPI not ready\n");
+        if (self->lamps) {
+            if (lamps_init(lh_num_lamps(node_id())) < 0) {
+                printf("Metronome: lamp SPI not ready\n");
+            }
+            lamps_set(false, false);
+            printf("Metronome: %u lamps\n", lamps_count());
+        } else {
+            printf("Metronome: lamps disabled\n");
         }
-        lamps_set(false, false);
-        printf("Metronome: %u lamps\n", lamps_count());
         printf("Metronome: first beat after %lld ms, period %lld ms\n",
                (long long)(self->warmup / 1000000LL), (long long)(self->period / 1000000LL));
     =}
@@ -113,7 +120,9 @@ reactor Beat(
         instant_t physical = env->get_physical_time(env);
 
         bool accent = (self->count % self->beats_per_bar) == 0;
-        lamps_set(true, accent);
+        if (self->lamps) {
+            lamps_set(true, accent);
+        }
 
         // lag = physical - logical (stored as latency relative to the logical time of the beat)
         instant_t logical = env->get_logical_time(env);
@@ -127,7 +136,9 @@ reactor Beat(
     reaction(off) {=
         gpio_pin_set_raw(metronome_gpio, MARKER_PIN, 0);
         gpio_pin_set_dt(&metronome_led, 0);
-        lamps_set(false, false);
+        if (self->lamps) {
+            lamps_set(false, false);
+        }
     =}
 
     reaction(shutdown) {=
@@ -135,7 +146,9 @@ reactor Beat(
 
         gpio_pin_set_raw(metronome_gpio, MARKER_PIN, 0);
         gpio_pin_set_dt(&metronome_led, 0);
-        lamps_set(false, false);
+        if (self->lamps) {
+            lamps_set(false, false);
+        }
         printf("Metronome: %d beats\n", self->count);
     =}
 }
