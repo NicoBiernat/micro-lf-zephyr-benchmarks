@@ -129,6 +129,71 @@ static void print_net_diagnostics(void) {
 }
 #endif
 
+// Temporary startup diagnostics (large stars, Metronome n = 118): every NET_MONITOR_PERIOD_MS, print the current and
+// maximum use of the network packet/buffer pools, the stack's drop counters and the CoAP channel summary
+// (COAPMON lines, see CoapUdpIpChannel_log_summary). The thread is cooperative with the highest priority, so it still
+// reports when the runtime (main thread, priority 0) or the network threads hog the CPU. Set to 0 to disable.
+#ifndef NET_MONITOR_PERIOD_MS
+#define NET_MONITOR_PERIOD_MS 1000
+#endif
+
+#if NET_MONITOR_PERIOD_MS > 0
+#include <zephyr/net/net_pkt.h>
+#if defined(CONFIG_NET_STATISTICS_USER_API)
+#include <zephyr/net/net_stats.h>
+#endif
+
+// Defined by reactor-uc's Zephyr CoAP channel if COAP_UDP_IP_CHANNEL_STATS is set.
+void CoapUdpIpChannel_log_summary(void) __attribute__((weak));
+
+#define NET_MONITOR_STACK_SIZE 1536
+static K_THREAD_STACK_DEFINE(net_monitor_stack, NET_MONITOR_STACK_SIZE);
+static struct k_thread net_monitor_thread;
+
+static void net_monitor(void *p1, void *p2, void *p3) {
+    (void)p1;
+    (void)p2;
+    (void)p3;
+    struct k_mem_slab *rx, *tx;
+    struct net_buf_pool *rx_data, *tx_data;
+    net_pkt_get_info(&rx, &tx, &rx_data, &tx_data);
+    while (true) {
+        k_msleep(NET_MONITOR_PERIOD_MS);
+        int64_t now = k_uptime_get();
+#if defined(CONFIG_NET_BUF_POOL_USAGE)
+        uint32_t rx_bufs_used = rx_data->buf_count - (uint32_t)atomic_get(&rx_data->avail_count);
+        uint32_t tx_bufs_used = tx_data->buf_count - (uint32_t)atomic_get(&tx_data->avail_count);
+#else
+        uint32_t rx_bufs_used = 0, tx_bufs_used = 0;
+#endif
+        printk("NETMON t=%lld ms: used now/max: rx pkts %u/%u tx pkts %u/%u rx bufs %u/%u tx bufs %u/%u\n",
+               (long long)now, (unsigned)k_mem_slab_num_used_get(rx), (unsigned)k_mem_slab_max_used_get(rx),
+               (unsigned)k_mem_slab_num_used_get(tx), (unsigned)k_mem_slab_max_used_get(tx), rx_bufs_used,
+#if defined(CONFIG_NET_BUF_POOL_USAGE)
+               (unsigned)rx_data->max_used, tx_bufs_used, (unsigned)tx_data->max_used);
+#else
+               0u, tx_bufs_used, 0u);
+#endif
+#if defined(CONFIG_NET_STATISTICS_USER_API)
+        struct net_stats st;
+        if (net_mgmt(NET_REQUEST_STATS_GET_ALL, NULL, &st, sizeof(st)) == 0) {
+            printk("NETMON t=%lld ms: ipv4 recv=%u drop=%u udp recv=%u drop=%u processing_error=%u\n", (long long)now,
+                   st.ipv4.recv, st.ipv4.drop, st.udp.recv, st.udp.drop, st.processing_error);
+        }
+#endif
+        if (CoapUdpIpChannel_log_summary != NULL) {
+            CoapUdpIpChannel_log_summary();
+        }
+    }
+}
+
+static void start_net_monitor(void) {
+    k_thread_create(&net_monitor_thread, net_monitor_stack, K_THREAD_STACK_SIZEOF(net_monitor_stack), net_monitor,
+                    NULL, NULL, NULL, K_HIGHEST_THREAD_PRIO, 0, K_NO_WAIT);
+    k_thread_name_set(&net_monitor_thread, "net_monitor");
+}
+#endif
+
 int main(void) {
     if (0 != init()) { // platform dependent custom initialization
         printf("Init failed, rebooting...\n");
@@ -141,6 +206,9 @@ int main(void) {
     init_coap_transmission_parameters();
 #endif
 
+#if NET_MONITOR_PERIOD_MS > 0
+    start_net_monitor();
+#endif
     printf("Initialized, starting micro-LF runtime!\n");
     record_lf_start_time();
     lf_start(); // run lingua franca (until LF shutdown/timeout)
