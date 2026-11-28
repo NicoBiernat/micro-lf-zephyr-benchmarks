@@ -51,9 +51,10 @@ preamble {=
 =}
 
 @logging("INFO")
-@timeout(300s) // safety net in case messages are lost
+@timeout(310s) // safety net in case messages are lost
 federated reactor(
     n_receivers: int = 1,
+    warmup: time = 0s,
     period: time = 100ms,
     lamps: bool = false,
     replies: bool = false
@@ -61,7 +62,7 @@ federated reactor(
     @clock_sync(grandmaster=true)
     @maxwait(0) // config: sender_maxwait (W_s: with replies, how long the sender waits for missing replies; delays every frame, too)
     @interface_coap(name="coap0", address="192.168.1.13")
-    sender = new Sender(n_receivers = n_receivers, period = period, lamps = lamps)
+    sender = new Sender(n_receivers = n_receivers, warmup = warmup, period = period, lamps = lamps)
 
     @maxwait(0) // config: maxwait (how long a receiver waits for its chunk before it displays without it)
     @interface_coap(name="coap0", address="192.168.1.14") // must directly follow the sender's address
@@ -75,11 +76,11 @@ federated reactor(
     receivers.reply -> sender.reply after 0
 }
 
-reactor Sender(n_receivers: int = 1, period: time = 100ms, lamps: bool = false) {
+reactor Sender(n_receivers: int = 1, warmup: time = 0s, period: time = 100ms, lamps: bool = false) {
     output[n_receivers] out: chunk_t
     input[n_receivers] reply: instant_t // send time of the frame, echoed by the receivers
 
-    timer frame(0, period)
+    timer frame(warmup, period)
 
     reaction(startup) {=
         record_startup(env); // federation startup time, see lf_main.c
@@ -94,7 +95,7 @@ reactor Sender(n_receivers: int = 1, period: time = 100ms, lamps: bool = false) 
             if (self->lamps) {
                 int id = node_id() + 1 + i; // controller id of receiver i
                 for (int j = 0; j < lh_num_lamps(id); j++) {
-                    if ((lh_start[id] + j) / LH_COLS == bar_row) {
+                    if ((lh_start_idx(id) + j) / LH_COLS == bar_row) {
                         chunk.rgb[j][0] = 255; // orange
                         chunk.rgb[j][1] = 120;
                     }

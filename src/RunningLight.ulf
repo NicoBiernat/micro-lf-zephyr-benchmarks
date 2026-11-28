@@ -35,15 +35,20 @@ preamble {=
  * so the source has id 14 and `last` id 13 (the other way around than in LatencyChain): the chain runs through the
  * windows of 14, 15, ... and ends with the windows of 13, directly before the source's, so the light wraps around.
  */
-@timeout(300s) // a demo run; the source also stops the run when new_measurement returns false
+@timeout(60s) // a demo run; the source also stops the run when new_measurement returns false
 @platform("zephyr")
 @logging("INFO")
-federated reactor(n_fwds: int = 1, delay: time = 100ms, period: time = 2700ms) { // period = 27 * delay (diagonal)
+federated reactor(
+    n_fwds: int = 1,
+    delay: time = 100ms,
+    warmup: time = 0s,
+    period: time = 2700ms // period = 27 * delay (diagonal)
+) {
     @maxwait(0) // do not wait for an input to advance logical time
     @clock_sync(grandmaster=true)
     // @interface_tcp(name="if1", address="192.168.1.14")
     @interface_coap(name="coap0", address="192.168.1.14") // .14 and .13 swapped compared to LatencyChain, see above
-    srcdst = new SourceAndDestination(delay = delay, period = period)
+    srcdst = new SourceAndDestination(delay = delay, warmup = warmup, period = period)
 
     // A bank cannot be split, so the last forwarder is a separate instance for the physical link.
     // Unlike in LatencyChain, the forwarders have own events (the lamp steps), so they must not wait for an input:
@@ -135,7 +140,7 @@ reactor Forwarder(bank_index: int = 0, delay: time = 100ms) {
 
 // Source and Destination in one reactor/federate such that it can correctly measure the latency
 // (otherwise the physical clocks of source and destination might differ)
-reactor SourceAndDestination(delay: time = 100ms, period: time = 2700ms) {
+reactor SourceAndDestination(delay: time = 100ms, warmup: time = 0s, period: time = 2700ms) {
     preamble {=
         // A random fully saturated color (random hue), so that every light is clearly visible.
         static light_t random_light(void) {
@@ -151,7 +156,7 @@ reactor SourceAndDestination(delay: time = 100ms, period: time = 2700ms) {
             }
         }
     =}
-    timer send(0, period)
+    timer send(warmup, period)
 
     output out: light_t
     input in: light_t

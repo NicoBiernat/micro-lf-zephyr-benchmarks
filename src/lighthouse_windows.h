@@ -48,6 +48,10 @@ static const uint8_t lh_lamps[LH_MAX_ID + 1] = {
       3,   3,   3,   3,   2,   3,   4,   2,   2,   3,
 };
 
+static inline uint16_t lh_start_idx(int id) {
+    return (id >= 0 && id <= LH_MAX_ID) ? lh_start[id] : 0;
+}
+
 // Number of lamps of controller id (0 for ids without a controller or out of range).
 static inline uint8_t lh_num_lamps(int id) {
     return (id >= 0 && id <= LH_MAX_ID) ? lh_lamps[id] : 0;
