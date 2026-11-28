@@ -6,7 +6,9 @@ import numpy as np
 import pandas as pd
 
 from . import clocksync
+from .benchmarks import is_per_round
 from .results import NS_PER_S
+from .runtime import runtime_table
 from .shutdown import missing_shutdown, shutdown_delay, shutdown_table
 
 META_KEYS = ["experiment", "benchmark", "n", "channel", "after_ms", "maxwait_ms", "sender_maxwait_ms", "period_ms", "to_all",
@@ -118,6 +120,43 @@ def fan_in(run):
     }
 
 
+def round_table(run):
+    """FullyConnected with to_all (see benchmarks.is_per_round): per worker the rounds after the warm-up that had
+    their whole period before the shutdown, how many of them completed (one measurement each) and how many did not
+    (not all pongs back before the next round started). A measurement belongs to round
+    floor((logical - first round) / period). Empty if not per round, or without the period
+    or shutdown records. With the timer offset `warmup` of the program, round k starts at start + warmup + k * period."""
+    columns = ["rounds", "complete_rounds", "incomplete_rounds"]
+    period = run.meta.get("period_ms")
+    if not is_per_round(run.bench, run.meta) or not period or run.shutdown.empty:
+        return pd.DataFrame(columns=columns)
+    p = int(period * 1e6)
+    t0 = run.start + int(run.meta.get("warmup_ms", 0) * 1e6)  # start of round 0
+    first = max(0, -(-(run.warmup_end - t0) // p))  # first round that starts after the warm-up of the analysis
+    rows = {}
+    for i, s in run.shutdown.iterrows():
+        if pd.isna(s["shutdown_time"]):
+            continue
+        last = (int(s["shutdown_time"]) - t0) // p - 1  # last round whose period ended by the shutdown
+        rounds = max(0, last - first + 1)
+        m = run.measurements[run.measurements["id"] == i]
+        k = (m["logical"] - t0) // p
+        complete = int(((k >= first) & (k <= last)).sum())
+        rows[i] = (rounds, complete, rounds - complete)
+    return pd.DataFrame.from_dict(rows, orient="index", columns=columns)
+
+
+def rounds_summary(run):
+    """Totals of round_table over the workers ({} if not per round): incomplete_round_fraction = 0 means that every
+    round fit into the period."""
+    t = round_table(run)
+    if t.empty:
+        return {}
+    total = int(t["rounds"].sum())
+    return {"complete_rounds": int(t["complete_rounds"].sum()), "incomplete_rounds": int(t["incomplete_rounds"].sum()),
+            "incomplete_round_fraction": t["incomplete_rounds"].sum() / total if total else np.nan}
+
+
 def lag_trend(run):
     """Slope of the median lag over time after the warm-up in µs/s (clearly > 0: the system is saturated)."""
     tags = per_tag(main_federates(run), "lag")
@@ -151,6 +190,9 @@ def federate_table(run, threshold_ns):
     t = t.join(results.add_prefix("rounds_"))
     t["boot_to_start_ms"] = run.startup["boot_to_start"] / 1e6
     t["startup_lag_us"] = run.startup["startup_lag"] / 1e3
+    rounds = round_table(run)
+    if len(rounds):
+        t = t.join(rounds)
     if not run.shutdown.empty:
         s = shutdown_table(run)
         t["shutdown"] = t.index.isin(s.index)
@@ -158,6 +200,9 @@ def federate_table(run, threshold_ns):
         t["shutdown_requested"] = s["requested"]
         t["shutdown_propagation_us"] = s["propagation"] / 1e3
         t["shutdown_lag_us"] = s["shutdown_lag"] / 1e3
+    rt = runtime_table(run)
+    if len(rt):
+        t = t.join(rt)
     return t.reset_index()
 
 
@@ -169,6 +214,9 @@ def run_summary(run, threshold_ns):
     results = clocksync.round_results(run).sum()
     hop = per_hop_cost(run) if run.bench.is_chain else {}
     shutdown = shutdown_table(run)
+    rt = runtime_table(run)
+    rt_max = lambda c: rt[c].max() if len(rt) else np.nan  # noqa: E731
+    rt_sum = lambda c: int(rt[c].sum()) if len(rt) else np.nan  # noqa: E731
     return {
         "run": run.name,
         **{k: run.meta.get(k) for k in META_KEYS},
@@ -193,9 +241,19 @@ def run_summary(run, threshold_ns):
         "boot_to_start_max_ms": run.startup["boot_to_start"].max() / 1e6,
         **{f"{k}_us": v / 1e3 for k, v in hop.items()},
         **fan_in(run),
+        **rounds_summary(run),
         "shutdown_federates": len(shutdown),
         "shutdown_missing": " ".join(map(str, missing_shutdown(run))),
         "shutdown_inconsistent": int((~shutdown["consistent"].astype(bool)).sum()),
         "shutdown_delay_ms": shutdown_delay(run) / 1e6,
         **stats_us(shutdown["propagation"].astype(float), "shutdown_propagation", ("p50", "max")),
+        "runtime_federates": len(rt),
+        "drops_total": rt_sum("drops"),
+        "negotiated_max_ms": rt_max("negotiated_ms"),
+        "cpu_main_max_pct": rt_max("cpu_main_pct"),
+        "cpu_idle_min_pct": rt["cpu_idle_pct"].min() if len(rt) else np.nan,
+        "coap_retransmissions_total": rt_sum("coap_retransmissions"),
+        "coap_failed_total": rt_sum("coap_failed"),
+        "coap_dropped_total": rt_sum("coap_dropped"),
+        "net_drops_total": rt_sum("net_drops"),
     }

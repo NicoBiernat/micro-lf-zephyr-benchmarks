@@ -9,13 +9,15 @@ import math
 
 import pandas as pd
 
+from .benchmarks import is_per_round
 from .metrics import has_fan_in
 from .results import NS_PER_S
+from .runtime import drop_details
 from .shutdown import missing_shutdown, shutdown_table
 
 OK, WARN, FAIL = "OK", "WARN", "FAIL"
 ORDER = {OK: 0, WARN: 1, FAIL: 2}
-CHECKS = ["federates", "measurements", "clock_sync", "saturation", "tardy", "shutdown", "build"]
+CHECKS = ["federates", "measurements", "clock_sync", "saturation", "tardy", "shutdown", "runtime", "build"]
 
 # A federate's steady measurements below this fraction of the median of the measuring federates -> WARN
 MIN_MEASUREMENT_FRACTION = 0.9
@@ -51,6 +53,9 @@ def check_run(run, federates, summary):
         measuring = measuring.drop(run.special_id, errors="ignore")
     if measuring.empty:
         add("measurements", FAIL, "no measurements")
+    elif is_per_round(run.bench, run.meta):  # only complete rounds are measured, the rest is a result (saturation)
+        add("measurements", OK, f"{measuring['steady_measurements'].median():.0f} complete rounds per worker after "
+                                "the warm-up (median)")
     else:
         median = measuring["steady_measurements"].median()
         few = measuring[measuring["steady_measurements"] < MIN_MEASUREMENT_FRACTION * median]
@@ -94,7 +99,12 @@ def check_run(run, federates, summary):
     # saturation: the lag must not keep growing
     steady_s = (run.measurements["logical"].max() - run.warmup_end) / NS_PER_S if len(run.measurements) else 0
     growth = summary["lag_trend_us_per_s"] * steady_s
-    if isinstance(growth, float) and math.isnan(growth):
+    incomplete = summary.get("incomplete_round_fraction")
+    if incomplete is not None and incomplete > 0:  # FullyConnected with to_all: rounds that did not fit into P
+        add("saturation", WARN, f"{incomplete:.1%} of the rounds incomplete ({summary['incomplete_rounds']} of "
+                                f"{summary['incomplete_rounds'] + summary['complete_rounds']}): not all pongs back "
+                                "within the period")
+    elif isinstance(growth, float) and math.isnan(growth):
         add("saturation", OK, "too short to tell")
     elif growth > MAX_LAG_GROWTH_US:
         add("saturation", WARN, f"lag grows by {growth / 1e3:.1f} ms over the run "
@@ -125,6 +135,26 @@ def check_run(run, federates, summary):
         else:
             add("shutdown", OK, f"all at one tag, max {summary['shutdown_propagation_max_us'] / 1e3:.1f} ms "
                                 "after the request")
+
+    # runtime record: nothing dropped by the runtime, no message lost by a CoAP channel (older firmware sends no record)
+    if "drops" not in f:
+        add("runtime", OK, "no runtime records (older firmware)")
+    else:
+        with_record = f[f["has_results"] & f["drops"].notna()]
+        without = f[f["has_results"] & f["drops"].isna()]
+        drops = drop_details(with_record)
+        lost = {c: int(with_record[f"coap_{c}"].sum()) for c in ("failed", "dropped")}
+        lost = {c: n for c, n in lost.items() if n}
+        if drops or lost or len(without):
+            parts = [f"{n} {e}" for e, n in drops.items()]
+            if drops:
+                parts[0] = f"ids {_ids(with_record.index[with_record['drops'] > 0])} dropped: " + parts[0]
+            parts += [f"{n} CoAP messages {c}" for c, n in lost.items()]
+            if len(without):
+                parts.append(f"no runtime record from ids {_ids(without.index)}")
+            add("runtime", WARN, "; ".join(parts))
+        else:
+            add("runtime", OK, f"no drops, max CPU main {with_record['cpu_main_pct'].max():.0f} %")
 
     # provenance: firmware from build_benchmark.sh (build id checked by the collector)
     if run.expected_ids is not None and run.positions is not None:

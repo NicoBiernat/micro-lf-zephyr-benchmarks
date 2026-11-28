@@ -15,7 +15,7 @@ Output (default: analysis/figures; for the thesis use -o ../thesis/figures/resul
     report.md            start here: per experiment of the run plan (T1.1 ...) the runs, their key numbers and
                          checks, findings, figures (experiments/) and the parameters of the dependent experiments
     checks.md, .csv      per run: are the results complete and usable (federates, measurements, clock sync,
-                         saturation, tardy inputs, shutdown, build)? OK / WARN / FAIL with details
+                         saturation, tardy inputs, shutdown, runtime drops, build)? OK / WARN / FAIL with details
     <run>/*.svg          figures of one run
     <run>/*.csv          the data derived for them, same name (box statistics per federate, median and maximum per
                          tag, spread per tag, error bound per hop count), and clock_rounds.csv (every valid
@@ -30,7 +30,7 @@ Times in the CSV files are in the unit of the column suffix (_us, _ms; t: s sinc
 Setup (once, in lf-zephyr-uc-template):
     python3 -m venv analysis/.venv && analysis/.venv/bin/pip install -r analysis/requirements.txt
 Usage:
-    analysis/.venv/bin/python analysis/analyze.py ../metrics-collector/results [-o OUT] [--warmup 10]
+    analysis/.venv/bin/python analysis/analyze.py results [-o OUT] [--warmup 10]
 """
 
 import argparse

@@ -8,6 +8,9 @@
     <id>-shutdown.csv   shutdown_hw, shutdown_physical, shutdown_time, shutdown_microstep, request_physical,
                         request_time, request_microstep (empty if the federate did not request the shutdown),
                         shutdown_lag, request_to_shutdown
+    <id>-runtime.csv    version, ev_<event>, connected_hw, handshake_hw, negotiated_hw (empty if not reached),
+                        cycles_all, cycles_<thread group>, stack_<thread group>, coap_<counter>, net_<counter>
+                        (see runtime.py)
     run.json            optional: build.json of the build (metrics-collector -build; program, parameters, configured
                         literals and the federates with id, instance and bank index) or the benchmark and parameters
                         given by hand (metrics-collector -name ... -param key=value)
@@ -24,10 +27,10 @@ from pathlib import Path
 
 import pandas as pd
 
-from .benchmarks import GENERIC, Benchmark, build_meta, find_benchmark, guess_meta, parse_value
+from .benchmarks import GENERIC, Benchmark, build_meta, configured, find_benchmark, guess_meta, is_true, parse_value
 
 NS_PER_S = 1e9
-ID_FILE = re.compile(r"^(\d+)(?:-(tardy|clocksync|startup|shutdown))?\.csv$")
+ID_FILE = re.compile(r"^(\d+)(?:-(tardy|clocksync|startup|shutdown|runtime))?\.csv$")
 MEASUREMENT_COLUMNS = ["logical", "physical", "latency", "lag"]
 CLOCK_COLUMNS = ["seq", "priority", "master_index", "hw_time", "synced_time", "offset", "rtt", "correction_ppb",
                  "error_bound"]
@@ -53,6 +56,7 @@ class Run:
     startup: pd.DataFrame  # index id: STARTUP_COLUMNS (ns)
     tardy: pd.Series  # id -> number of tardy inputs
     shutdown: pd.DataFrame  # index id: SHUTDOWN_COLUMNS (ns; request columns <NA> if not requested)
+    runtime: pd.DataFrame  # index id: all columns of <id>-runtime.csv (milestones <NA> if not reached)
     expected_ids: list | None  # ids of all federates of the run, None if n is unknown
     positions: pd.Series | None  # id -> position (see bank_index) from build.json, None without
 
@@ -118,6 +122,9 @@ def load_run(path, overrides, warmup_s):
         meta = {**guess_meta(path.name, bench), **meta}
     if bench is not GENERIC:
         meta["benchmark"] = bench.name
+    if "to_all" in meta:
+        meta["to_all"] = is_true(meta["to_all"])
+    bench = configured(bench, meta)
 
     measurements = _concat({i: _read_measurements(f) for i, f in files.get("", {}).items()},
                            ["id", *MEASUREMENT_COLUMNS])
@@ -126,12 +133,15 @@ def load_run(path, overrides, warmup_s):
                              dtype="int64")
     clock = _concat({i: _clock_rounds(df) for i, df in clock_files.items()}, ["id", *CLOCK_COLUMNS, "result"])
     grandmasters = {i for i, n in clock_rounds.items() if n == 0 and not (clock["id"] == i).any()}
-    startup = pd.DataFrame({i: _read_csv(f)[STARTUP_COLUMNS].iloc[0] for i, f in files.get("startup", {}).items()},
-                           index=STARTUP_COLUMNS).T.apply(_int64)
+    startup = pd.DataFrame({i: _read_csv(f)[STARTUP_COLUMNS + ["boot_hw"]].iloc[0]
+                            for i, f in files.get("startup", {}).items()},
+                           index=STARTUP_COLUMNS + ["boot_hw"]).T.apply(_int64)
     tardy = pd.Series({i: int(_read_csv(f)["tardy_count"].iloc[0]) for i, f in files.get("tardy", {}).items()},
                       dtype="int64")
     shutdown = pd.DataFrame({i: _read_csv(f)[SHUTDOWN_COLUMNS].iloc[0] for i, f in files.get("shutdown", {}).items()},
                             index=SHUTDOWN_COLUMNS).T.apply(_int64)
+    runtime_rows = {i: _read_csv(f).iloc[0] for i, f in files.get("runtime", {}).items()}
+    runtime = pd.DataFrame(runtime_rows).T.apply(_int64) if runtime_rows else pd.DataFrame()
 
     positions = None
     if federates is not None:
@@ -153,7 +163,7 @@ def load_run(path, overrides, warmup_s):
     else:
         start = 0
     run = Run(path, meta, bench, ids, special_id, start, start + int(warmup_s * NS_PER_S), measurements, clock,
-              clock_rounds, grandmasters, startup, tardy, shutdown, expected_ids, positions)
+              clock_rounds, grandmasters, startup, tardy, shutdown, runtime, expected_ids, positions)
     m = run.measurements
     m["t"] = (m["logical"] - start) / NS_PER_S
     m["steady"] = m["logical"] >= run.warmup_end

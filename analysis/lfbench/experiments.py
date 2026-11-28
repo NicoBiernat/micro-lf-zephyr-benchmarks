@@ -270,11 +270,13 @@ def t22_findings(d, _):
 def t23_findings(d, _):
     out = []
     ok = d[(d["tardy_fraction"] == 0) & ~d["saturated"]]
-    out.append(f"Largest n without tardy messages and without a growing lag: {fmt(ok['n'].max())}." if len(ok)
-               else "Every n is saturated.")
+    out.append(f"Largest n at which every round fits into the period (no incomplete rounds, no tardy messages, no "
+               f"growing lag): {fmt(ok['n'].max())}." if len(ok) else "Every n is saturated.")
     for n, g in d.groupby("n"):
-        out.append(f"n = {fmt(n)}: round trip p50 {fmt(_q(g, 'metric_p50_us'))} µs, p99 "
-                   f"{fmt(_q(g, 'metric_p99_us'))} µs, tardy {fmt(_q(g, 'tardy_fraction'))} per measurement.")
+        out.append(f"n = {fmt(n)}: round completion time p50 {fmt(_q(g, 'metric_p50_us'))} µs, p99 "
+                   f"{fmt(_q(g, 'metric_p99_us'))} µs (period {_range(g, 'period_ms', 'ms')}), incomplete rounds "
+                   f"{fmt(_q(g, 'incomplete_round_fraction'))}, tardy {fmt(_q(g, 'tardy_fraction'))} per "
+                   "measurement.")
     return out
 
 
@@ -352,9 +354,11 @@ EXPERIMENTS = [
                [("period_ms", "lag"), ("period_ms", "lag_trend")], expected=("tardy", "saturation"),
                planned=(50, 33, 20, 10), findings=t22_findings),
     Experiment("T2.3", "FullyConnected, all destinations: stress test", "RQ2",
-               "Messages per round ~ n²: from some n on, the round trip exceeds the period.",
-               lambda r: _is("FullyConnected")(r) and _true(r, "to_all"), ["n"], [*METRIC, *TARDY, *LAG],
-               [("n", "metric"), ("n", "tardy")], expected=("tardy", "saturation"), planned=(2, 10, 20, 30, 45),
+               "Messages per round ~ n²: from some n on, the round completion time (round start until the last pong) "
+               "exceeds the period, so rounds stay incomplete.",
+               lambda r: _is("FullyConnected")(r) and _true(r, "to_all"), ["n"],
+               [*METRIC, ("incomplete_round_fraction", "incomplete rounds"), *TARDY, *LAG],
+               [("n", "metric"), ("n", "incomplete_rounds"), ("n", "tardy")], expected=("tardy", "saturation"), planned=(2, 10, 20, 30, 45),
                findings=t23_findings),
     Experiment("T2.5", "Fan-in on the star (replies)", "RQ2, RQ3",
                "Larger W_s: more complete aggregates, fewer late replies, higher lag of the aggregate.",

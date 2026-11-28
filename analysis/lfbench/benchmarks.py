@@ -1,5 +1,6 @@
 """The benchmarks and the run metadata (benchmark, n, channel, after, maxwait, period, ...)."""
 
+import dataclasses
 import math
 import re
 from dataclasses import dataclass
@@ -80,6 +81,25 @@ def find_benchmark(name):
     """The benchmark whose name is a prefix of name (ignoring case and separators), e.g. "latency_chain_8nodes"."""
     key = _letters(name or "")
     return next((b for b in BENCHMARKS if key.startswith(_letters(b.name))), GENERIC)
+
+
+def is_true(v):
+    """A boolean parameter from build.json (bool) or run.json / the command line (string or number)."""
+    return v is True or (isinstance(v, str) and v.lower() in ("true", "1", "yes")) or (
+        isinstance(v, (int, float)) and not isinstance(v, bool) and v == 1)
+
+
+def is_per_round(bench, meta):
+    """FullyConnected with to_all: one measurement per round = time from the start of the round until its last pong
+    (round completion time); rounds that do not complete within the period are incomplete (see incomplete_rounds)."""
+    return bench.name == "FullyConnected" and is_true(meta.get("to_all"))
+
+
+def configured(bench, meta):
+    """The benchmark as configured by the run's parameters (to_all changes the main metric of FullyConnected)."""
+    if is_per_round(bench, meta):
+        return dataclasses.replace(bench, metric_label="round completion time")
+    return bench
 
 
 def parse_value(v):

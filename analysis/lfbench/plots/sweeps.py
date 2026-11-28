@@ -7,6 +7,7 @@ import numpy as np
 import pandas as pd
 from matplotlib.colors import LinearSegmentedColormap
 
+from ..benchmarks import find_benchmark
 from .style import BLUE_RAMP, CHANNEL_COLOR, SERIES, TEXT, legend
 
 
@@ -28,6 +29,7 @@ VS_N = [
      "shutdown after first request [µs]"),
     ("spread", _quantiles("spread"), "spread of reactions [µs]"),
     ("tardy", [("tardy_fraction", "", "-")], "tardy inputs per measurement"),
+    ("incomplete_rounds", [("incomplete_round_fraction", "", "-")], "incomplete rounds (not within the period)"),
 ]
 VS_N_FIXED = ["channel", "after_ms", "maxwait_ms", "sender_maxwait_ms", "period_ms", "to_all", "replies"]
 
@@ -74,8 +76,11 @@ X_LABELS = {"n": "number of federates n (without the special federate)", "period
 def plot_sweeps(summary, out):
     """All figures across runs, each with a CSV of its points (the means over repeated runs). out: FigureWriter of
     the sweeps directory."""
-    for bench, df in summary.groupby("benchmark"):
-        metric = df["metric"].iloc[0]
+    # one set of figures per benchmark and main metric (FullyConnected with to_all measures the round completion time
+    # instead of the round trip, so its runs get their own figures)
+    for (bench, metric), df in summary.groupby(["benchmark", "metric"]):
+        if metric != find_benchmark(bench).metric_label:  # the default metric keeps the plain file names
+            bench = f"{bench}_{metric.replace(' ', '_')}"
         for name, ys, ylabel in VS_N:
             if name == "tardy" and not df["tardy_total"].any():
                 continue  # no tardy inputs in any run
