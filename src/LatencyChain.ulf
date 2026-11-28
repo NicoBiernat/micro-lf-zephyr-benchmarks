@@ -16,6 +16,12 @@
  *
  * The period must be larger than the time a forwarder needs per message (a few ms), otherwise the
  * messages queue up (saturation, see T2.2 in thesis/notes/benchmark-plan.md).
+ *
+ * Workaround for long chains: a dummy star connection srcdst.sync_out -> every forwarder (as in
+ * Metronome.ulf) makes srcdst a direct neighbor of all federates. The start-time negotiation then needs
+ * ~2 lock-step rounds instead of n_fwds + 2, clock sync is one hop from the grandmaster for everyone
+ * (no multi-hop servo cascade), and the shutdown propagates in ~2 steps. No message is ever sent on it;
+ * the measured messages still travel along the chain.
  */
 preamble {=
     #include "benchmark.h"
@@ -24,19 +30,25 @@ preamble {=
 @timeout(120s) // safety net only (counts from the start tag): the source stops the run when new_measurement returns false (~1000 * period + RTT)
 @platform("zephyr")
 @logging("INFO")
-federated reactor(n_fwds: int = 1, period: time = 50ms) { // the chain has n_fwds + 1 forwarders
+federated reactor(
+    n_fwds: int = 1, // the chain has n_fwds + 1 forwarders
+    warmup: time = 0s,
+    period: time = 50ms
+) {
     @maxwait(0) // do not wait for an input to advance logical time
     @clock_sync(grandmaster=true)
     // @interface_tcp(name="if1", address="192.168.1.13")
     @interface_coap(name="coap0", address="192.168.1.13")
-    srcdst = new SourceAndDestination(period = period)
+    srcdst = new SourceAndDestination(warmup = warmup, period = period)
 
     // A bank cannot be split, so the last forwarder is a separate instance for the physical link.
     // @interface_tcp(name="if1", address="192.168.1.14")
+    @maxwait(0) // never wait for the (unused) sync input; the chain input is the only one carrying data
     @interface_coap(name="coap0", address="192.168.1.14")
     last = new Forwarder()
 
     // @interface_tcp(name="if1", address="192.168.1.15")
+    @maxwait(0) // never wait for the (unused) sync input; the chain input is the only one carrying data
     @interface_coap(name="coap0", address="192.168.1.15")
     fwds = new[n_fwds] Forwarder()
 
@@ -48,11 +60,15 @@ federated reactor(n_fwds: int = 1, period: time = 50ms) { // the chain has n_fwd
     srcdst.out, fwds.out -> fwds.in, last.in after 0 // after 0 prevents stp violations
     @buffer(8)
     last.out ~> srcdst.in // physical: tagged at arrival, never late
+
+    // star from srcdst to all forwarders (for startup, clock sync and shutdown only, no messages are sent)
+    (srcdst.sync_out)+ -> fwds.sync, last.sync
 }
 
 reactor Forwarder(bank_index: int = 0) {
     input in: instant_t
     output out: instant_t
+    input sync: void // dummy star from srcdst, see the header comment
 
     reaction(startup) {=
         record_startup(env); // federation startup time, see lf_main.c
@@ -74,11 +90,12 @@ reactor Forwarder(bank_index: int = 0) {
 
 // Source and Destination in one reactor/federate such that it can correctly measure the latency
 // (otherwise the physical clocks of source and destination might differ)
-reactor SourceAndDestination(period: time = 50ms) {
-    timer send(0, period)
+reactor SourceAndDestination(warmup: time = 0s, period: time = 50ms) {
+    timer send(warmup, period)
 
     output out: instant_t
     input in: instant_t
+    output sync_out: void // dummy star to all forwarders, never set
 
     reaction(startup) {=
         record_startup(env); // federation startup time, see lf_main.c
