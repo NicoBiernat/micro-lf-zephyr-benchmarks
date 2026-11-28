@@ -143,8 +143,11 @@ results of firmware from the build directory it was started on:
 
 ```sh
 linc-updater -multi-binary -firmware-path builds/Star-n_receivers=118-after=10ms
-metrics-collector -build builds/Star-n_receivers=118-after=10ms
+metrics-collector -build builds/Star-n_receivers=118-after=10ms -results results
 ```
+
+The collector writes the results to `<results>/<name>` (`-results`, default `results` relative to the working
+directory).
 
 `-e EXPERIMENT` tags the builds with an experiment of the run plan (stored in `build.json`, name prefix), e.g.
 `./build_benchmark.sh -e T1.3 Star n_receivers=1,15,118 after=0` builds `builds/T1.3-Star-n_receivers=1-after=0`, ...
