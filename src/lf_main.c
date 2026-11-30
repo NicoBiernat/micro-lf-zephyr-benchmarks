@@ -73,17 +73,8 @@ static const struct device *const wdt = DEVICE_DT_GET(DT_ALIAS(watchdog0));
 static struct net_mgmt_event_callback lnk_cb;
 static K_SEM_DEFINE(eth_link_sem, 0, 1);
 
-// Catch kernel panics from Zephyr (done in reactor-uc zephyr platform)
-// void k_sys_fatal_error_handler(unsigned int reason, const struct arch_esf* esf) {
-//   (void)esf;
-//   printf("Zephyr kernel panic reason = %d\n", reason);
-//   k_msleep(1000);
-//   sys_reboot(SYS_REBOOT_COLD);
-// }
-
-// TODO: test if _exit works and reboots (fatal errors are caught in reactor-uc and call exit(1))
-
-/* Overrides Zephyr's __weak _exit() implementation */
+// Overrides Zephyr's __weak _exit() implementation
+// Fatal errors from Zephyr are caught in reactor-uc zephyr platform and call exit
 FUNC_NORETURN void _exit(int status) {
     printk("Application exited with status: %d\n", status);
     // exit() is also reached from interrupt context, e.g. reactor-uc's k_sys_fatal_error_handler runs in the
