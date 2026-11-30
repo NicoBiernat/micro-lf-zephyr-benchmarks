@@ -11,6 +11,15 @@ A configuration sets values that are fixed at compile time:
   (`@interface_coap(name="coap0", address=...)` <-> `@interface_tcp(name="tcp0", address=...)`, the address stays).
   TCP also needs a Kconfig overlay (TCP, POSIX threads and sockets sized to the largest number of peers of a
   federate), see the command kconfig.
+- addresses that follow a parameter: a line marked with `// address: <parameter>` gets the parameter's value as the
+  last byte of its address string, e.g. `@interface_coap(name="coap0", address="192.168.1.14") // address:
+  first_receiver_id`, so `first_receiver_id=13` sets the parameter and the address together.
+- federates on a Linux host: `native_federates=<instance>[+<instance>...]` (default `none`) builds the listed
+  instances for POSIX instead of Zephyr: it adds `@platform("NATIVE")` to the instantiation and gives its interface
+  the host's address (NATIVE_HOST_IP). `+` separates several instances, because a comma means one build per value
+  (`native_federates=none,sender` builds both variants). Only with `channel=tcp` (the only channel that runs on
+  POSIX), not for banks, and for now only one instance: the metrics-collector identifies a federate by the last
+  byte of its source address, so two federates on one host would get the same id.
 
 Commands:
     expand <program> [--name NAME] [--experiment EXPERIMENT] [key=value[,value...] ...]
@@ -42,6 +51,9 @@ TIME_UNITS = r"(?:nsecs?|ns|usecs?|us|msecs?|ms|secs?|seconds?|s|mins?|minutes?|
 # A number with an optional time unit, or forever/never, that is not part of an identifier, a string or an address.
 LITERAL = re.compile(rf"(?<![\w.\"])(?:\d+(?:\.\d+)?(?:\s*{TIME_UNITS})?|forever|never)(?![\w.\"])")
 MARKER = re.compile(r"//.*\bconfig:\s*(\w+)")
+ADDRESS_MARKER = re.compile(r"//.*\baddress:\s*(\w+)")
+ADDRESS = re.compile(r'(address\s*=\s*"\d+\.\d+\.\d+\.)(\d+)(")')
+NATIVE_HOST_IP = "192.168.0.1"  # the Lighthouse VM, which also runs the metrics-collector
 HEADER = re.compile(r"\bfederated\s+reactor\s*(?:\w+\s*)?\(")
 PARAM = re.compile(r"(\w+)\s*:\s*[\w\[\]* ]+?\s*=\s*([^,]+?)\s*(?=,|$)")
 
@@ -99,10 +111,78 @@ def source_channel(source):
     return channels.pop()
 
 
+def address_markers(source):
+    """[(line index, parameter)] of the lines marked with `address: <parameter>`."""
+    found = []
+    for i, line in enumerate(source.splitlines()):
+        m = ADDRESS_MARKER.search(line)
+        if m:
+            if len(ADDRESS.findall(line[:line.index("//")])) != 1:
+                fail(f"line marked with `address: {m.group(1)}` must contain exactly one IPv4 address: {line.strip()}")
+            found.append((i, m.group(1)))
+    return found
+
+
+def substitute_addresses(source, values):
+    """Sets the last byte of the address on every line marked with `address: <parameter>` to the parameter."""
+    lines = source.splitlines(keepends=True)
+    for i, param in address_markers(source):
+        if param in values:
+            byte = values[param]
+            if not re.fullmatch(r"\d+", byte) or not 1 <= int(byte) <= 254:
+                fail(f"{param}={byte} is used as the last byte of an address, so it must be in 1..254")
+            code, comment = lines[i][:lines[i].index("//")], lines[i][lines[i].index("//"):]
+            lines[i] = ADDRESS.sub(lambda m: m.group(1) + byte + m.group(3), code) + comment
+    return "".join(lines)
+
+
+def substitute_native(source, native, channel):
+    """Builds the instances in `native` ('none' or 'a+b') for POSIX: @platform("NATIVE") and the host's address."""
+    instances = [] if native == "none" else [x for x in native.split("+") if x]
+    if not instances:
+        return source
+    if channel != "tcp":
+        fail(f"native_federates needs channel=tcp (the only network channel on POSIX), not {channel}")
+    if len(instances) > 1:
+        fail("only one native federate is supported for now: federates on one host share its address, and the "
+             "metrics-collector identifies a federate by the last byte of its source address")
+    lines = source.splitlines(keepends=True)
+    for inst in instances:
+        pattern = re.compile(rf"^(\s*){re.escape(inst)}\s*=\s*new\s*(\[?)")
+        hits = [(i, m) for i, line in enumerate(lines) if (m := pattern.match(line))]
+        if len(hits) != 1:
+            fail(f"native_federates: expected one instantiation `{inst} = new ...`, found {len(hits)}")
+        i, m = hits[0]
+        if m.group(2):
+            fail(f"native_federates: {inst} is a bank; only single federates can be native")
+        # The annotations of the instantiation are the lines directly above it that start with @ (or are comments).
+        j = i - 1
+        interface = None
+        while j >= 0 and re.match(r"\s*(@|//)", lines[j]):
+            if re.match(r"\s*@platform", lines[j]):
+                fail(f"native_federates: {inst} already has a @platform annotation")
+            if INTERFACE.match(lines[j]):
+                interface = j
+            j -= 1
+        if interface is None:
+            fail(f"native_federates: {inst} has no @interface_... annotation")
+        ip_re = re.compile(r'(address\s*=\s*")[^"]*(")')
+        if not ip_re.search(lines[interface]):
+            fail(f"native_federates: the interface of {inst} has no address")
+        lines[interface] = ip_re.sub(lambda a: a.group(1) + NATIVE_HOST_IP + a.group(2), lines[interface], count=1)
+        lines.insert(i, f'{m.group(1)}@platform("NATIVE") // native_federates={native}\n')
+    return "".join(lines)
+
+
 def configurable(source):
-    """{key: (default value, [(start, end)])} of all parameters, marked literals and the channel."""
+    """{key: (default value, [(start, end)])} of all parameters, marked literals, the channel and the native
+    federates."""
     keys = {name: (source[s:e], [(s, e)]) for name, (s, e) in parameters(source).items()}
+    for _, param in address_markers(source):
+        if param not in keys:
+            fail(f"`address: {param}` does not name a parameter of the federated reactor")
     keys["channel"] = (source_channel(source), [])
+    keys["native_federates"] = ("none", [])
     for key, spans in markers(source).items():
         values = {source[s:e] for s, e in spans}
         if len(values) != 1:
@@ -114,15 +194,17 @@ def configurable(source):
 
 
 def substitute(source, keys, values):
-    if "channel" in values:
-        if values["channel"] not in CHANNELS:
-            fail(f"channel must be one of {', '.join(CHANNELS)}, not {values['channel']}")
-        source = substitute(source, keys, {k: v for k, v in values.items() if k != "channel"})
-        ch = values["channel"]
-        return INTERFACE.sub(lambda m: f'{m.group(1)}@interface_{ch}(name="{ch}0"', source)
+    channel = values.get("channel", keys["channel"][0])
+    if channel not in CHANNELS:
+        fail(f"channel must be one of {', '.join(CHANNELS)}, not {channel}")
+    # Literals and parameters first (by offset in the original source), then the line-based transformations.
     spans = sorted(((s, e, values[k]) for k, (_, ss) in keys.items() if k in values for s, e in ss), reverse=True)
     for s, e, v in spans:
         source = source[:s] + v + source[e:]
+    source = substitute_addresses(source, values)
+    source = substitute_native(source, values.get("native_federates", "none"), channel)
+    if "channel" in values:
+        source = INTERFACE.sub(lambda m: f'{m.group(1)}@interface_{channel}(name="{channel}0"', source)
     return source
 
 
@@ -200,6 +282,7 @@ def expand(args):
             "versions": versions,
             "params": {k: json_value(effective[k]) for k in parameters(source)},
             "config": {k: json_value(effective[k]) for k in keys if k not in parameters(source) and k != "channel"},
+            # e.g. "sender" or "none"; the platform of every federate is added by finish
             "channel": effective["channel"],
             "given": list(values),
         }
@@ -222,7 +305,9 @@ def finish(args):
         ip = fed["default_interface"]["ip_address"]
         channels.add(fed["default_interface"]["type"])
         bank = fed.get("bank_idx") if fed.get("is_bank") else None
-        peers = max(peers, len(fed["default_interface"].get("endpoints", [])))  # one endpoint per peer channel
+        platform = fed.get("platform", "auto").upper()  # lfc writes e.g. "native" (Linux host) or "auto"/"zephyr" (a board)
+        if platform != "NATIVE":  # the Kconfig overlay is only for the Zephyr federates
+            peers = max(peers, len(fed["default_interface"].get("endpoints", [])))  # one endpoint per peer channel
         federates.append({
             "id": int(ip.rsplit(".", 1)[1]),
             "ip": ip,
@@ -231,6 +316,7 @@ def finish(args):
             "bank_index": bank,
             "grandmaster": fed.get("clock_sync_params", {}).get("grandmaster", False),
             "maxwait": fed.get("maxwait"),
+            "platform": "native" if platform == "NATIVE" else "zephyr",
         })
     federates.sort(key=lambda f: f["id"])
     ids = [f["id"] for f in federates]
@@ -240,7 +326,7 @@ def finish(args):
     if channel != info.get("channel", channel):
         fail(f"lfc generated {channel} channels, but the configuration has channel={info['channel']}")
     info["channel"] = channel
-    info["max_peers"] = peers  # largest number of network channels of one federate
+    info["max_peers"] = peers  # largest number of network channels of one Zephyr federate
     info["federates"] = federates
     (directory / "build.json").write_text(json.dumps(info, indent=2) + "\n")
 

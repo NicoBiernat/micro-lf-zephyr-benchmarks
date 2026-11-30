@@ -22,7 +22,7 @@ the lowest id (or at the first_id parameter, if given), and the special federate
 
 import json
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 import pandas as pd
@@ -59,6 +59,8 @@ class Run:
     runtime: pd.DataFrame  # index id: all columns of <id>-runtime.csv (milestones <NA> if not reached)
     expected_ids: list | None  # ids of all federates of the run, None if n is unknown
     positions: pd.Series | None  # id -> position (see bank_index) from build.json, None without
+    # id -> "zephyr" or "native" (federate on a Linux host, native_federates) from build.json; empty without
+    platforms: dict = field(default_factory=dict)
 
     @property
     def name(self):
@@ -164,6 +166,8 @@ def load_run(path, overrides, warmup_s):
         start = 0
     run = Run(path, meta, bench, ids, special_id, start, start + int(warmup_s * NS_PER_S), measurements, clock,
               clock_rounds, grandmasters, startup, tardy, shutdown, runtime, expected_ids, positions)
+    if federates is not None:
+        run.platforms = {int(f["id"]): f.get("platform", "zephyr") for f in federates}
     m = run.measurements
     m["t"] = (m["logical"] - start) / NS_PER_S
     m["steady"] = m["logical"] >= run.warmup_end

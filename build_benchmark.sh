@@ -25,6 +25,7 @@ function show_usage_and_exit {
     echo "-n: name of the build directories (default: EXPERIMENT-Program or Program), followed by -key=value for"
     echo "    every given key"
     echo "Example: ./build_benchmark.sh -e T1.3 Star n_receivers=1,15,118 after=0"
+    echo "Sender on the Linux host: ./build_benchmark.sh Star native_federates=sender channel=tcp first_receiver_id=13"
     exit 1
 }
 
@@ -81,11 +82,34 @@ for DIR in $CONFIG_DIRS; do
     mkdir -p $BUILD_DIR
     python3 scripts/benchmark_config.py kconfig $DIR $KCONFIG
 
-    FEDERATES=$(ls $SRC_GEN)
-    FIRST=$(echo "$FEDERATES" | head -n 1)
+    # Federates for a Linux host (federate.json "platform": "native", see native_federates in
+    # scripts/benchmark_config.py) are built with native/CMakeLists.txt, each in its own build directory; all other
+    # federates are Zephyr firmware from the shared build directory.
+    ZEPHYR_FEDERATES=""
+    NATIVE_FEDERATES=""
+    for fed in $(ls $SRC_GEN); do
+        if [[ $(jq -r '.platform | ascii_upcase' $SRC_GEN/${fed}/federate.json) = "NATIVE" ]]; then
+            NATIVE_FEDERATES="$NATIVE_FEDERATES $fed"
+        else
+            ZEPHYR_FEDERATES="$ZEPHYR_FEDERATES $fed"
+        fi
+    done
+
+    for fed in $NATIVE_FEDERATES; do
+        echo "Building ${LF_MAIN}_$fed ($DIR) for POSIX..."
+        NATIVE_BUILD_DIR=build/${LF_MAIN}-benchmark-native/${fed}
+        time cmake -S native -B $NATIVE_BUILD_DIR -DLF_SRC_GEN_DIR=$PWD/$SRC_GEN -DFEDERATE=${fed} \
+            -DBENCHMARK_BUILD_ID=${BUILD_ID}
+        time cmake --build $NATIVE_BUILD_DIR -j $(nproc)
+        ID=$(jq -r .default_interface.ip_address $SRC_GEN/${fed}/federate.json | awk -F. '{print $NF}')
+        cp $NATIVE_BUILD_DIR/app $DIR/${ID}-${fed}
+        echo "Built ${fed} -> $DIR/${ID}-${fed} (POSIX executable)"
+    done
+
+    FIRST=$(echo $ZEPHYR_FEDERATES | awk '{print $1}')
     mkdir -p $FED_SRC_DIR
     CONFIGURED="false"
-    for fed in $FEDERATES; do
+    for fed in $ZEPHYR_FEDERATES; do
         echo "Building ${LF_MAIN}_$fed ($DIR)..."
         # Copy only changed files (by content) and remove files of the previous federate (see build.sh).
         rsync -r --checksum --delete \
@@ -111,4 +135,8 @@ echo "Done. Per configuration:"
 for DIR in $CONFIG_DIRS; do
     echo "  linc-updater -multi-binary -firmware-path $PWD/$DIR"
     echo "  metrics-collector -build $PWD/$DIR"
+    for EXE in $(ls $DIR | grep -E '^[0-9]+-'); do
+        ID=${EXE%%-*}
+        echo "  on the host (192.168.0.$ID): ./$EXE | tee logs/192.168.0.$ID.log  (copy $PWD/$DIR/$EXE)"
+    done
 done

@@ -8,6 +8,10 @@ the dry runs, also for runs with logging off.
   time negotiated), the same clock as boot_hw of the startup record
 - CPU cycles per thread group between the startup and the shutdown reaction, and the stack high-water mark per group
 - the totals of all CoAP channels (CoapUdpIpChannel_get_total_stats) and Zephyr's network statistics
+
+Federates on a Linux host (platform "native" in build.json, benchmark_posix.c) only record the events and milestones:
+their CPU, stack, CoAP and network columns are <NA> here (the record has 0), never 0 %. Their boot_hw is the start of
+the process, so their milestones are ms since the process start.
 """
 
 import pandas as pd
@@ -44,6 +48,11 @@ def runtime_table(run):
     for c in COAP_COUNTERS:
         t[f"coap_{c}"] = r[f"coap_{c}"]
     t["net_drops"] = sum(r[f"net_{c}"] for c in NET_DROPS)
+    native = [i for i in t.index if run.platforms.get(i) == "native"]
+    if native:
+        na_columns = [c for c in t.columns if c.startswith(("cpu_", "stack_", "coap_")) or c == "net_drops"]
+        t[na_columns] = t[na_columns].astype("Float64")
+        t.loc[native, na_columns] = pd.NA
     return t
 
 

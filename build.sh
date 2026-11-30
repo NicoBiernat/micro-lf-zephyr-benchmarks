@@ -112,9 +112,26 @@ function copy_federate_artifacts {
 }
 
 echo "Building as FEDERATED"
+
+# Federates for a Linux host (@platform("NATIVE"), federate.json "platform": "native") are built with
+# native/CMakeLists.txt, each in its own build directory; the loops below only build the Zephyr federates.
+ZEPHYR_FEDERATES=""
+for fed in $(ls src-gen/${LF_MAIN}); do
+    if [[ $(jq -r '.platform | ascii_upcase' src-gen/${LF_MAIN}/${fed}/federate.json 2>/dev/null) = "NATIVE" ]]; then
+        echo "Building ${LF_MAIN}_$fed for POSIX..."
+        NATIVE_BUILD_DIR=$BUILD_DIR/native/${fed}
+        time cmake -S native -B $NATIVE_BUILD_DIR -DLF_SRC_GEN_DIR=$PWD/src-gen/${LF_MAIN} -DFEDERATE=${fed}
+        time cmake --build $NATIVE_BUILD_DIR -j $(nproc)
+        mkdir -p ${BIN_DIR}/${fed}
+        cp $NATIVE_BUILD_DIR/app ${BIN_DIR}/${fed}/${LF_MAIN}_${fed}
+        echo "Successfully built ${LF_MAIN}_${fed} (POSIX executable ${BIN_DIR}/${fed}/${LF_MAIN}_${fed})"
+    else
+        ZEPHYR_FEDERATES="$ZEPHYR_FEDERATES $fed"
+    fi
+done
 if [[ -n "${LF_PER_FEDERATE_BUILD}" ]]; then
     echo "Running per-federate build (slow, recompiles kernel and libraries for every federate)"
-    for fed in $(ls src-gen/${LF_MAIN}); do
+    for fed in $ZEPHYR_FEDERATES; do
         echo "Building ${LF_MAIN}_$fed..."
         FED_BUILD_DIR=$BUILD_DIR/${fed}
         time cmake -B $FED_BUILD_DIR -DLF_MAIN=${LF_MAIN} -DFEDERATE=${fed} -DNO_LFC=true
@@ -131,7 +148,7 @@ fi
 echo "Running shared build (fast, compiles kernel and libraries only once)"
 FED_SRC_DIR=$BUILD_DIR/federate_src
 mkdir -p $FED_SRC_DIR
-FEDERATES=$(ls src-gen/${LF_MAIN})
+FEDERATES=$ZEPHYR_FEDERATES
 CONFIGURED="false"
 for fed in $FEDERATES; do
     echo "Building ${LF_MAIN}_$fed (shared build)..."

@@ -34,12 +34,16 @@
  * lamps at the display time. A late chunk is then shown one frame late, so the bar tears between rooms.
  * With lamps = false (benchmark), the chunks stay empty and no lamp is touched; the messages have the
  * same size in both cases. The sender's room stays dark. The receivers find their windows by their
- * controller id node_id() (last byte of the IP, see lighthouse_windows.h). The sender assumes that the
- * receivers' addresses directly follow its own (receiver i has id node_id() + 1 + i), as configured below.
+ * controller id node_id() (last byte of the IP, see lighthouse_windows.h). The sender does not depend on its
+ * own address: receiver i has the controller id first_receiver_id + i. The receivers' interface address is
+ * marked with `address: first_receiver_id`, so build_benchmark.sh (first_receiver_id=...) sets both.
+ *
+ * The sender can also run on a Linux host (build_benchmark.sh native_federates=sender channel=tcp, see
+ * scripts/benchmark_config.py): it then has the host's address, and the receivers can start at id 13.
  */
 preamble {=
+    #include <stddef.h>
     #include "benchmark.h"
-    #include "lamps.h"
     #include "lighthouse_windows.h"
 
     // One chunk of a frame for one receiver: 6 RGB lamps per controller, like in the Lighthouse.
@@ -48,6 +52,11 @@ preamble {=
         instant_t sent; // physical time when the sender sent the frame
         uint8_t rgb[6][3];
     } chunk_t;
+
+    // Chunks are copied byte by byte (serialize_payload_default), so a sender and receivers on different
+    // platforms (e.g. x86-64 and Cortex-M0+) must agree on the layout.
+    _Static_assert(sizeof(chunk_t) == 32, "chunk_t layout differs between platforms");
+    _Static_assert(offsetof(chunk_t, rgb) == 8, "chunk_t layout differs between platforms");
 =}
 
 @logging("INFO")
@@ -57,15 +66,23 @@ federated reactor(
     warmup: time = 0s,
     period: time = 100ms,
     lamps: bool = false,
-    replies: bool = false
+    replies: bool = false,
+    first_receiver_id: int = 14
 ) {
+    // first_receiver_id: controller id (last byte of the address) of receiver 0, see the receivers' interface
     @clock_sync(grandmaster=true)
     @maxwait(0) // config: sender_maxwait (W_s: with replies, how long the sender waits for missing replies; delays every frame, too)
     @interface_coap(name="coap0", address="192.168.1.13")
-    sender = new Sender(n_receivers = n_receivers, warmup = warmup, period = period, lamps = lamps)
+    sender = new Sender(
+        n_receivers = n_receivers,
+        warmup = warmup,
+        period = period,
+        lamps = lamps,
+        first_receiver_id = first_receiver_id
+    )
 
     @maxwait(0) // config: maxwait (how long a receiver waits for its chunk before it displays without it)
-    @interface_coap(name="coap0", address="192.168.1.14") // must directly follow the sender's address
+    @interface_coap(name="coap0", address="192.168.1.14") // address: first_receiver_id
     receivers = new[n_receivers] Receiver(period = period, delay = 10ms, lamps = lamps, replies = replies) // config: after
 
     // A = 10ms. `after` has to be a literal, and the receivers' delay must be equal to it: both lines are marked
@@ -76,7 +93,13 @@ federated reactor(
     receivers.reply -> sender.reply after 0
 }
 
-reactor Sender(n_receivers: int = 1, warmup: time = 0s, period: time = 100ms, lamps: bool = false) {
+reactor Sender(
+    n_receivers: int = 1,
+    warmup: time = 0s,
+    period: time = 100ms,
+    lamps: bool = false,
+    first_receiver_id: int = 14
+) {
     output[n_receivers] out: chunk_t
     input[n_receivers] reply: instant_t // send time of the frame, echoed by the receivers
 
@@ -93,7 +116,7 @@ reactor Sender(n_receivers: int = 1, warmup: time = 0s, period: time = 100ms, la
         for (int i = 0; i < self->n_receivers; i++) {
             chunk_t chunk = {.sent = sent};
             if (self->lamps) {
-                int id = node_id() + 1 + i; // controller id of receiver i
+                int id = self->first_receiver_id + i; // controller id of receiver i
                 for (int j = 0; j < lh_num_lamps(id); j++) {
                     if ((lh_start_idx(id) + j) / LH_COLS == bar_row) {
                         chunk.rgb[j][0] = 255; // orange
@@ -140,6 +163,10 @@ reactor Receiver(
     lamps: bool = false,
     replies: bool = false
 ) {
+    preamble {=
+        #include "lamps.h" // lamp driver (Zephyr), only the receivers drive lamps
+    =}
+
     input in: chunk_t
     output reply: instant_t
 
