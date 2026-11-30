@@ -8,6 +8,16 @@
 	};
 };
 
+/* System timer: the RP2040's 64-bit 1 MHz TIMER instead of the SysTick (see prj.conf). Needs
+ * patches/zephyr-rpi-pico-system-timer.patch. */
+&systick {
+	status = "disabled";
+};
+
+&timer {
+	status = "okay";
+};
+
 /* uncomment for logging over USB */
 // &zephyr_udc0 {
 //     usb_cdc: usb_cdc_0 {

@@ -1,0 +1,282 @@
+diff --git a/drivers/timer/CMakeLists.txt b/drivers/timer/CMakeLists.txt
+index f3b0599cdcb..15d97314593 100644
+--- a/drivers/timer/CMakeLists.txt
++++ b/drivers/timer/CMakeLists.txt
+@@ -45,6 +45,7 @@ zephyr_library_sources_ifdef(CONFIG_REALTEK_RTS5912_RTMR realtek_rts5912_rtmr.c)
+ zephyr_library_sources_ifdef(CONFIG_RENESAS_RA_ULPT_TIMER renesas_ra_ulpt_timer.c)
+ zephyr_library_sources_ifdef(CONFIG_RENESAS_RX_TIMER_CMT renesas_rx_cmt.c)
+ zephyr_library_sources_ifdef(CONFIG_RISCV_MACHINE_TIMER riscv_machine_timer.c)
++zephyr_library_sources_ifdef(CONFIG_RPI_PICO_SYSTEM_TIMER rpi_pico_timer.c)
+ zephyr_library_sources_ifdef(CONFIG_RV32M1_LPTMR_TIMER rv32m1_lptmr_timer.c)
+ zephyr_library_sources_ifdef(CONFIG_RZA2M_OSTM_TIMER renesas_rza2m_os_timer.c)
+ zephyr_library_sources_ifdef(CONFIG_RZ_OS_TIMER renesas_rz_gtm_timer.c)
+diff --git a/drivers/timer/Kconfig b/drivers/timer/Kconfig
+index f84baa857e9..70f54943406 100644
+--- a/drivers/timer/Kconfig
++++ b/drivers/timer/Kconfig
+@@ -120,6 +120,7 @@ source "drivers/timer/Kconfig.renesas_rx"
+ source "drivers/timer/Kconfig.renesas_rz"
+ source "drivers/timer/Kconfig.renesas_rza2m"
+ source "drivers/timer/Kconfig.riscv_machine"
++source "drivers/timer/Kconfig.rpi_pico"
+ source "drivers/timer/Kconfig.rv32m1_lptmr"
+ source "drivers/timer/Kconfig.sam0_rtc"
+ source "drivers/timer/Kconfig.silabs"
+diff --git a/drivers/timer/Kconfig.rpi_pico b/drivers/timer/Kconfig.rpi_pico
+new file mode 100644
+index 00000000000..dbb12104682
+--- /dev/null
++++ b/drivers/timer/Kconfig.rpi_pico
+@@ -0,0 +1,19 @@
++# LOCAL PATCH (lf-zephyr-uc-template/patches/zephyr-rpi-pico-system-timer.patch)
++# SPDX-License-Identifier: Apache-2.0
++
++config RPI_PICO_SYSTEM_TIMER
++	bool "Raspberry Pi Pico TIMER as the system timer"
++	default y
++	depends on DT_HAS_RASPBERRYPI_PICO_TIMER_ENABLED
++	# Only one system timer: disable the SysTick node in the devicetree.
++	depends on !CORTEX_M_SYSTICK
++	# The counter driver resets the TIMER and connects all alarm interrupts.
++	depends on !COUNTER_TIMER_RPI_PICO
++	select TICKLESS_CAPABLE
++	select TIMER_HAS_64BIT_CYCLE_COUNTER
++	help
++	  Use the RP2040/RP2350 TIMER (64-bit, 1 MHz, free running) with alarm 0
++	  as the system timer instead of the Cortex-M SysTick. The counter is never
++	  reset, so the kernel clock does not lose cycles when timeouts are
++	  reprogrammed (the tickless SysTick does). Cycle resolution is 1 us.
++	  Enable the TIMER node and disable the SysTick node in the devicetree.
+diff --git a/drivers/timer/rpi_pico_timer.c b/drivers/timer/rpi_pico_timer.c
+new file mode 100644
+index 00000000000..f8e91473b5d
+--- /dev/null
++++ b/drivers/timer/rpi_pico_timer.c
+@@ -0,0 +1,201 @@
++/*
++ * System timer driver for the Raspberry Pi Pico (RP2040/RP2350) TIMER peripheral.
++ *
++ * LOCAL PATCH (lf-zephyr-uc-template/patches/zephyr-rpi-pico-system-timer.patch).
++ *
++ * The TIMER is a free-running 64-bit counter at 1 MHz (from the watchdog tick generator, i.e. the
++ * crystal) with four 32-bit alarms. The kernel's cycle counter is the TIMER itself and the next
++ * timeout is set by writing a compare value (alarm 0), so the counter is never reset or reloaded
++ * and no cycles can be lost. With the Cortex-M SysTick in tickless mode, every reprogramming
++ * resets the 24-bit counter and loses the cycles between the driver's last read and the reset, so
++ * the kernel clock runs slow under load.
++ *
++ * The alarm only compares the lower 32 bits of the counter. So a timeout is at most CYCLES_MAX
++ * ahead (the kernel splits longer timeouts itself), and a target that has already passed when it
++ * is written is caught and the interrupt is forced instead of waiting for the next wrap
++ * (2^32 us, about 71.6 min).
++ *
++ * Only alarm 0 is used, but the counter driver (counter_rpi_pico_timer) cannot be enabled at the
++ * same time: it resets the TIMER and connects all four alarm interrupts.
++ *
++ * SPDX-License-Identifier: Apache-2.0
++ */
++
++#define DT_DRV_COMPAT raspberrypi_pico_timer
++
++#include <zephyr/init.h>
++#include <zephyr/irq.h>
++#include <zephyr/kernel.h>
++#include <zephyr/drivers/timer/system_timer.h>
++#include <zephyr/sys_clock.h>
++#include <zephyr/spinlock.h>
++
++#include <hardware/address_mapped.h>
++#include <hardware/structs/timer.h>
++
++#define TIMER_HW  ((timer_hw_t *)DT_INST_REG_ADDR(0))
++#define ALARM     0
++#define ALARM_BIT BIT(ALARM)
++#define ALARM_IRQ DT_INST_IRQ_BY_IDX(0, ALARM, irq)
++#define ALARM_PRIO DT_INST_IRQ_BY_IDX(0, ALARM, priority)
++
++BUILD_ASSERT(CONFIG_SYS_CLOCK_HW_CYCLES_PER_SEC == 1000000,
++	     "The TIMER counts at 1 MHz (CONFIG_SYS_CLOCK_HW_CYCLES_PER_SEC)");
++BUILD_ASSERT(CONFIG_SYS_CLOCK_HW_CYCLES_PER_SEC % CONFIG_SYS_CLOCK_TICKS_PER_SEC == 0,
++	     "CONFIG_SYS_CLOCK_TICKS_PER_SEC must divide 1000000");
++
++#define CYC_PER_TICK ((uint32_t)(CONFIG_SYS_CLOCK_HW_CYCLES_PER_SEC / CONFIG_SYS_CLOCK_TICKS_PER_SEC))
++
++/*
++ * Maximum distance of the alarm from the last announcement. It must stay below 2^31 so that the
++ * 32-bit alarm is unambiguous and the missed-target check (signed difference) works, and the
++ * cycles between two announcements must fit in 32 bits even if the interrupt is served late.
++ * 3/4 of 2^31 us is about 26.8 min.
++ */
++#define CYCLES_MAX ((uint32_t)(INT32_MAX / 4 * 3))
++
++/* Cycle count, tick count and elapsed ticks at the last announcement (protected by the kernel's
++ * timer lock, see sys_clock_lock()).
++ */
++static uint64_t last_count;
++static uint64_t last_ticks;
++static uint32_t last_elapsed;
++
++static uint64_t timer_count(void)
++{
++	timer_hw_t *timer = TIMER_HW;
++	uint32_t hi = timer->timerawh;
++	uint32_t lo;
++
++	/* Read the high word again until it did not change while reading the low word. */
++	for (;;) {
++		uint32_t next_hi;
++
++		lo = timer->timerawl;
++		next_hi = timer->timerawh;
++		if (next_hi == hi) {
++			break;
++		}
++		hi = next_hi;
++	}
++
++	return ((uint64_t)hi << 32) | lo;
++}
++
++/* Must be called with the timer lock held or before the interrupt is enabled. */
++static void set_alarm(uint64_t target)
++{
++	timer_hw_t *timer = TIMER_HW;
++
++	/* Writing the alarm arms it. It fires when the lower 32 bits of the counter equal it. */
++	timer->alarm[ALARM] = (uint32_t)target;
++
++	/* If the target has already passed (or passes right now), the alarm would only match after
++	 * the next wrap of the lower 32 bits. Disarm it and force the interrupt instead. If it did
++	 * match in the meantime, the interrupt is served once for both.
++	 */
++	if ((int64_t)(target - timer_count()) <= 0) {
++		timer->armed = ALARM_BIT; /* write 1 to disarm */
++		hw_set_bits(&timer->intf, ALARM_BIT);
++	}
++}
++
++static void timer_isr(const void *arg)
++{
++	ARG_UNUSED(arg);
++	timer_hw_t *timer = TIMER_HW;
++
++	k_spinlock_key_t key = sys_clock_lock();
++
++	/* Clear the raw interrupt (alarm match) and a forced one. */
++	timer->intr = ALARM_BIT;
++	hw_clear_bits(&timer->intf, ALARM_BIT);
++
++	uint64_t now = timer_count();
++	uint32_t dticks = (uint32_t)(now - last_count) / CYC_PER_TICK;
++
++	last_count += (uint64_t)dticks * CYC_PER_TICK;
++	last_ticks += dticks;
++	last_elapsed = 0;
++
++	if (!IS_ENABLED(CONFIG_TICKLESS_KERNEL)) {
++		set_alarm(last_count + CYC_PER_TICK);
++	}
++
++	sys_clock_announce_locked(dticks, key);
++}
++
++void sys_clock_set_timeout(int32_t ticks, bool idle)
++{
++	ARG_UNUSED(idle);
++
++	if (!IS_ENABLED(CONFIG_TICKLESS_KERNEL)) {
++		return;
++	}
++
++	uint64_t cyc;
++
++	if (ticks == K_TICKS_FOREVER) {
++		cyc = last_count + CYCLES_MAX;
++	} else {
++		/* ticks is relative to the tick the kernel last read with sys_clock_elapsed(). */
++		cyc = (last_ticks + last_elapsed + (uint32_t)MAX(ticks, 0)) * CYC_PER_TICK;
++		if ((cyc - last_count) > CYCLES_MAX) {
++			cyc = last_count + CYCLES_MAX;
++		}
++	}
++
++	set_alarm(cyc);
++}
++
++uint32_t sys_clock_elapsed(void)
++{
++	if (!IS_ENABLED(CONFIG_TICKLESS_KERNEL)) {
++		return 0;
++	}
++
++	uint32_t dticks = (uint32_t)(timer_count() - last_count) / CYC_PER_TICK;
++
++	last_elapsed = dticks;
++	return dticks;
++}
++
++uint32_t sys_clock_cycle_get_32(void)
++{
++	return TIMER_HW->timerawl;
++}
++
++uint64_t sys_clock_cycle_get_64(void)
++{
++	return timer_count();
++}
++
++static int sys_clock_driver_init(void)
++{
++	timer_hw_t *timer = TIMER_HW;
++
++	/* The clock driver has taken the TIMER out of reset and started its tick generator
++	 * (PRE_KERNEL_1), so it has been counting since then. Restart it at 0, so that cycle 0
++	 * (k_cycle_get_64()) is kernel tick 0: then absolute timeouts computed from the cycle
++	 * count (e.g. a wakeup at a given physical time) need no offset. TIMEHW must be written
++	 * after TIMELW: the write to TIMEHW sets both.
++	 */
++	timer->pause = 1;
++	timer->timelw = 0;
++	timer->timehw = 0;
++	timer->pause = 0;
++
++	IRQ_CONNECT(ALARM_IRQ, ALARM_PRIO, timer_isr, NULL, 0);
++
++	last_ticks = timer_count() / CYC_PER_TICK;
++	last_count = last_ticks * CYC_PER_TICK;
++
++	timer->intr = ALARM_BIT;
++	hw_set_bits(&timer->inte, ALARM_BIT);
++	set_alarm(last_count + CYC_PER_TICK);
++	irq_enable(ALARM_IRQ);
++
++	return 0;
++}
++
++SYS_INIT(sys_clock_driver_init, PRE_KERNEL_2, CONFIG_SYSTEM_CLOCK_INIT_PRIORITY);
+diff --git a/soc/raspberrypi/rpi_pico/rp2040/Kconfig.defconfig b/soc/raspberrypi/rpi_pico/rp2040/Kconfig.defconfig
+index cf8d862f2fd..3ec556f82fb 100644
+--- a/soc/raspberrypi/rpi_pico/rp2040/Kconfig.defconfig
++++ b/soc/raspberrypi/rpi_pico/rp2040/Kconfig.defconfig
+@@ -14,6 +14,8 @@ config NUM_IRQS
+ DT_CLK_SYS_PATH := $(dt_nodelabel_path,clk_sys)
+ 
+ config SYS_CLOCK_HW_CYCLES_PER_SEC
++	# LOCAL PATCH (lf-zephyr-uc-template/patches/zephyr-rpi-pico-system-timer.patch)
++	default 1000000 if RPI_PICO_SYSTEM_TIMER
+ 	default $(dt_node_int_prop_int,$(DT_CLK_SYS_PATH),clock-frequency)
+ 
+ config CPU_HAS_CUSTOM_FIXED_SOC_MPU_REGIONS
+diff --git a/soc/raspberrypi/rpi_pico/rp2350/Kconfig.defconfig b/soc/raspberrypi/rpi_pico/rp2350/Kconfig.defconfig
+index fef8c247c3f..536f739b633 100644
+--- a/soc/raspberrypi/rpi_pico/rp2350/Kconfig.defconfig
++++ b/soc/raspberrypi/rpi_pico/rp2350/Kconfig.defconfig
+@@ -17,6 +17,8 @@ config NUM_IRQS
+ DT_CLK_SYS_PATH := $(dt_nodelabel_path,clk_sys)
+ 
+ config SYS_CLOCK_HW_CYCLES_PER_SEC
++	# LOCAL PATCH (lf-zephyr-uc-template/patches/zephyr-rpi-pico-system-timer.patch)
++	default 1000000 if RPI_PICO_SYSTEM_TIMER
+ 	default $(dt_node_int_prop_int,$(DT_CLK_SYS_PATH),clock-frequency)
+ 
+ config CPU_HAS_CUSTOM_FIXED_SOC_MPU_REGIONS
