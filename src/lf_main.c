@@ -146,6 +146,65 @@ static void print_net_diagnostics(void) {
 // Defined by reactor-uc's Zephyr CoAP channel if COAP_UDP_IP_CHANNEL_STATS is set.
 void CoapUdpIpChannel_log_summary(void) __attribute__((weak));
 
+// Drift check of the kernel cycle counter (backlog: "Clock drift ... SysTick hypothesis"). reactor-uc's Zephyr platform
+// reads its physical time from k_cycle_get_64(), which on the RP2040 is the 24-bit Cortex-M SysTick extended in
+// software (cortex_m_systick.c); cycles can get lost when the counter is reprogrammed or a wrap is missed. The RP2040
+// TIMER is a 64-bit 1 MHz counter in hardware (clk_ref = 12 MHz crystal / 12, the tick generator started by Zephyr's
+// clock driver), so it cannot lose time. CLKMON prints how far the kernel's time is behind (negative) or ahead of it.
+// The raw registers are read here (no counter driver). Since the TIMER is the system timer
+// (patches/zephyr-rpi-pico-system-timer.patch), the kernel time is the TIMER and CLKMON must show diff = 0; with the
+// SysTick as system timer it shows the loss.
+#if DT_NODE_HAS_COMPAT(DT_NODELABEL(timer), raspberrypi_pico_timer)
+#define CLKMON 1
+#define CLKMON_TIMERAWH (*(volatile uint32_t *)(DT_REG_ADDR(DT_NODELABEL(timer)) + 0x24))
+#define CLKMON_TIMERAWL (*(volatile uint32_t *)(DT_REG_ADDR(DT_NODELABEL(timer)) + 0x28))
+
+// The raw registers are not latched: read high, low, high and retry if the low word wrapped in between.
+static uint64_t clkmon_timer_us(void) {
+    uint32_t hi, lo, hi2;
+    do {
+        hi = CLKMON_TIMERAWH;
+        lo = CLKMON_TIMERAWL;
+        hi2 = CLKMON_TIMERAWH;
+    } while (hi != hi2);
+    return ((uint64_t)hi << 32) | lo;
+}
+
+static uint64_t clkmon_timer0_us, clkmon_kernel0_ns;
+static uint64_t clkmon_last_timer_us;
+static int64_t clkmon_last_diff_ns;
+
+// Samples both clocks back to back (interrupts locked, so the pair is taken at the same instant within ~1 us).
+static void clkmon_sample(uint64_t *timer_us, uint64_t *kernel_ns) {
+    unsigned int key = irq_lock();
+    *kernel_ns = k_cyc_to_ns_floor64(k_cycle_get_64());
+    *timer_us = clkmon_timer_us();
+    irq_unlock(key);
+}
+
+static void clkmon_init(void) {
+    clkmon_sample(&clkmon_timer0_us, &clkmon_kernel0_ns);
+    clkmon_last_timer_us = clkmon_timer0_us;
+    clkmon_last_diff_ns = 0;
+}
+
+// diff = elapsed kernel time - elapsed TIMER time since clkmon_init(); ppm over the whole time and the last interval.
+static void clkmon_print(const char *what) {
+    uint64_t timer_us, kernel_ns;
+    clkmon_sample(&timer_us, &kernel_ns);
+    int64_t elapsed_ns = (int64_t)(timer_us - clkmon_timer0_us) * 1000;
+    int64_t diff_ns = (int64_t)(kernel_ns - clkmon_kernel0_ns) - elapsed_ns;
+    int64_t interval_ns = (int64_t)(timer_us - clkmon_last_timer_us) * 1000;
+    int64_t ppm_total = elapsed_ns > 0 ? diff_ns * 1000000 / elapsed_ns : 0;
+    int64_t ppm_last = interval_ns > 0 ? (diff_ns - clkmon_last_diff_ns) * 1000000 / interval_ns : 0;
+    printk("CLKMON %s timer=%llu us kernel=%llu us diff=%lld us ppm total=%lld last=%lld\n", what,
+           (unsigned long long)timer_us, (unsigned long long)(kernel_ns / 1000), (long long)(diff_ns / 1000),
+           (long long)ppm_total, (long long)ppm_last);
+    clkmon_last_timer_us = timer_us;
+    clkmon_last_diff_ns = diff_ns;
+}
+#endif
+
 #define NET_MONITOR_STACK_SIZE 1536
 static K_THREAD_STACK_DEFINE(net_monitor_stack, NET_MONITOR_STACK_SIZE);
 static struct k_thread net_monitor_thread;
@@ -184,6 +243,9 @@ static void net_monitor(void *p1, void *p2, void *p3) {
         if (CoapUdpIpChannel_log_summary != NULL) {
             CoapUdpIpChannel_log_summary();
         }
+#if defined(CLKMON)
+        clkmon_print("t");
+#endif
     }
 }
 
@@ -207,6 +269,9 @@ int main(void) {
 #endif
 
 #if NET_MONITOR_PERIOD_MS > 0
+#if defined(CLKMON)
+    clkmon_init();
+#endif
     start_net_monitor();
 #endif
     printf("Initialized, starting micro-LF runtime!\n");
@@ -214,6 +279,9 @@ int main(void) {
     lf_start(); // run lingua franca (until LF shutdown/timeout)
 
     printf("micro-LF runtime terminated, sending measurements...\n");
+#if NET_MONITOR_PERIOD_MS > 0 && defined(CLKMON)
+    clkmon_print("end"); // whole run (from main() to the shutdown), in case periodic lines were dropped by the log
+#endif
 #if defined(CONFIG_NET_STATISTICS_USER_API)
     print_net_diagnostics(); // before the upload, which adds its own traffic
 #endif
