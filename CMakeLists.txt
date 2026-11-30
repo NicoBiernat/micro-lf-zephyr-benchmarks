@@ -104,8 +104,10 @@ endif()
 
 # Lighthouse lamp driver (SPI1), usable from all LF programs via #include "lamps.h"
 target_sources(${LF_MAIN_TARGET} PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/lamps.c)
-# Benchmarking code, usable from all LF programs via #include "benchmark.h"
+# Benchmarking code, usable from all LF programs via #include "benchmark.h" (platform part: benchmark_zephyr.c;
+# federates on a Linux host use native/CMakeLists.txt with benchmark_posix.c)
 target_sources(${LF_MAIN_TARGET} PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/benchmark.c)
+target_sources(${LF_MAIN_TARGET} PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/benchmark_zephyr.c)
 # Build id of the configuration (build_benchmark.sh), uploaded with the measurements. Only benchmark.c depends on
 # it, so a new id recompiles only this file.
 if (DEFINED BENCHMARK_BUILD_ID)
