@@ -59,8 +59,7 @@ federated reactor(
     // Do NOT annotate the bank with @clock_sync(grandmaster=true): that would make every worker a
     // grandmaster. The first worker is selected automatically.
     @maxwait(0) // config: maxwait (do not wait for all ports; only some are present each tag)
-    // @interface_tcp(name="if1", address="192.168.1.13")
-    @interface_coap(name="coap0", address="192.168.1.13")
+    @interface_coap(name="coap0", address="192.168.1.17")
     workers = new[n_workers] Worker(n_workers = n_workers, warmup = warmup, period = period, to_all = to_all)
 
     // A: `after 0` for the latency runs, e.g. `after 10ms` for the consistency runs (a literal; P >= 2A).

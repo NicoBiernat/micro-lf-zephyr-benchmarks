@@ -37,19 +37,16 @@ federated reactor(
 ) {
     @maxwait(0) // do not wait for an input to advance logical time
     @clock_sync(grandmaster=true)
-    // @interface_tcp(name="if1", address="192.168.1.13")
     @interface_coap(name="coap0", address="192.168.1.13")
     srcdst = new SourceAndDestination(warmup = warmup, period = period)
 
     // A bank cannot be split, so the last forwarder is a separate instance for the physical link.
-    // @interface_tcp(name="if1", address="192.168.1.14")
     @maxwait(0) // never wait for the (unused) sync input; the chain input is the only one carrying data
-    @interface_coap(name="coap0", address="192.168.1.14")
+    @interface_coap(name="coap0", address="192.168.1.17")
     last = new Forwarder()
 
-    // @interface_tcp(name="if1", address="192.168.1.15")
     @maxwait(0) // never wait for the (unused) sync input; the chain input is the only one carrying data
-    @interface_coap(name="coap0", address="192.168.1.15")
+    @interface_coap(name="coap0", address="192.168.1.18")
     fwds = new[n_fwds] Forwarder()
 
     // daisy-chain setup:

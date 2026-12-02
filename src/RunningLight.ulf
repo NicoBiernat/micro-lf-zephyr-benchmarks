@@ -55,7 +55,6 @@ federated reactor(
     // with the default maxwait (forever), every lamp step would wait for the next light. This is safe, because a
     // forwarder has no own events left when the next light arrives (see spacing above).
     @maxwait(0)
-    // @interface_tcp(name="if1", address="192.168.1.13")
     @interface_coap(name="coap0", address="192.168.1.13")
     last = new Forwarder(delay = delay)
 

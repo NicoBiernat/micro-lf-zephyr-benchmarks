@@ -67,7 +67,7 @@ federated reactor(
     period: time = 100ms,
     lamps: bool = false,
     replies: bool = false,
-    first_receiver_id: int = 14
+    first_receiver_id: int = 17
 ) {
     // first_receiver_id: controller id (last byte of the address) of receiver 0, see the receivers' interface
     @clock_sync(grandmaster=true)
@@ -82,7 +82,7 @@ federated reactor(
     )
 
     @maxwait(0) // config: maxwait (how long a receiver waits for its chunk before it displays without it)
-    @interface_coap(name="coap0", address="192.168.1.14") // address: first_receiver_id
+    @interface_coap(name="coap0", address="192.168.1.17") // address: first_receiver_id
     receivers = new[n_receivers] Receiver(period = period, delay = 10ms, lamps = lamps, replies = replies) // config: after
 
     // A = 10ms. `after` has to be a literal, and the receivers' delay must be equal to it: both lines are marked
