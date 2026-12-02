@@ -113,6 +113,12 @@ if (DEFINED BENCHMARK_BUILD_ID)
   set_source_files_properties(${CMAKE_CURRENT_SOURCE_DIR}/src/benchmark.c PROPERTIES
                               COMPILE_DEFINITIONS BENCHMARK_BUILD_ID=${BENCHMARK_BUILD_ID}u)
 endif()
+# No log output at all (build_benchmark.sh with logging=OFF): printf of the programs and lf_main.c is compiled out
+# (main.h) and the network log backend is not started (lf_main.c); the Kconfig overlay turns off the UART backend.
+# Passed on every configure by build_benchmark.sh, so the shared CMake cache does not keep it.
+if (BENCHMARK_QUIET)
+  target_compile_definitions(${LF_MAIN_TARGET} PRIVATE BENCHMARK_QUIET=1)
+endif()
 
 # CoAP channel: /connect and /disconnect get a longer ACK timeout than /message (COAP_ACK_TIMEOUT_MS in lf_main.c,
 # 30 ms at the time). The first exchange with a peer includes ARP resolution and may hit a peer that is still booting;

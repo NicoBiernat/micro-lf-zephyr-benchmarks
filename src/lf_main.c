@@ -412,7 +412,7 @@ static int init_network(uint8_t id) {
     return 0;
 }
 
-static int init_net_logging() {
+static int __attribute__((unused)) init_net_logging() {
     // printf("Starting network logging backend\n");
 
     if (!log_backend_net_set_addr("192.168.0.1:59072")) {
@@ -460,10 +460,12 @@ static int init(void) {
         return ret;
     }
 
+#if !defined(BENCHMARK_QUIET) // logging=OFF: no network logs (and no UART backend, see the Kconfig overlay)
     ret = init_net_logging();
     if (ret < 0) {
         return ret;
     }
+#endif
     return 0;
 }
 

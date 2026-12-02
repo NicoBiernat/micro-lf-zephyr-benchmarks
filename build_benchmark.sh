@@ -77,13 +77,15 @@ for DIR in $CONFIG_DIRS; do
     # directory's CMake cache would otherwise keep the value of the previous configuration.
     LOG_LEVEL=LF_LOG_LEVEL_$(jq -r .config.logging $DIR/build.json)
     COAP_SEND_QUEUE_SIZE=$(jq -r .config.coap_send_queue $DIR/build.json)
+    # logging=OFF: no log output on the boards at all (printf compiled out, no network log, no UART backend)
+    BENCHMARK_QUIET=$([[ $LOG_LEVEL = LF_LOG_LEVEL_OFF ]] && echo ON || echo OFF)
 
     # lfc generates the configured source into src-gen/<path of the source>/<Program>.
     SRC_GEN=src-gen/$DIR/${LF_MAIN}
     rm -rf $SRC_GEN
     time ${REACTOR_UC_PATH}/ulf/bin/ulfc-dev -n $DIR/${LF_MAIN}.ulf -o $PWD --runtime-symlink
     python3 scripts/benchmark_config.py finish $DIR $SRC_GEN
-    # Kconfig overlay of the channel (TCP: sockets and threads sized to the peers; empty for CoAP)
+    # Kconfig overlay of the configuration (TCP: sockets and threads sized to the peers; logging=OFF: no UART log)
     KCONFIG=$PWD/$BUILD_DIR/channel.conf
     mkdir -p $BUILD_DIR
     python3 scripts/benchmark_config.py kconfig $DIR $KCONFIG
@@ -128,7 +130,7 @@ for DIR in $CONFIG_DIRS; do
             time cmake -B $BUILD_DIR -G Ninja -DLF_MAIN=${LF_MAIN} -DFEDERATE=${FIRST} \
                 -DLF_SHARED_FEDERATE_BUILD=ON -DNO_LFC=true -DLF_SRC_GEN_DIR=$PWD/$SRC_GEN \
                 -DBENCHMARK_BUILD_ID=${BUILD_ID} -DEXTRA_CONF_FILE=$KCONFIG \
-                -DLOG_LEVEL=${LOG_LEVEL} -DCOAP_SEND_QUEUE_SIZE=${COAP_SEND_QUEUE_SIZE}
+                -DLOG_LEVEL=${LOG_LEVEL} -DCOAP_SEND_QUEUE_SIZE=${COAP_SEND_QUEUE_SIZE} -DBENCHMARK_QUIET=${BENCHMARK_QUIET}
             CONFIGURED="true"
             # Kconfig of this configuration next to the configured source: prj.conf, the channel overlay and the
             # merged result that the firmware was built with (the shared build directory is overwritten by the

@@ -16,7 +16,17 @@
 #endif
 
 #undef printf
+#if defined(BENCHMARK_QUIET)
+// logging=OFF (build_benchmark.sh): no output at all; the call is compiled out (if (0)), the arguments stay "used"
+#define printf(...)                                                                                                    \
+    do {                                                                                                               \
+        if (0) {                                                                                                       \
+            LOG_INF(__VA_ARGS__);                                                                                      \
+        }                                                                                                              \
+    } while (0)
+#else
 #define printf(...) LOG_INF(__VA_ARGS__)
+#endif
 #endif
 
 uint8_t random_byte(void);
