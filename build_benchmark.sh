@@ -2,6 +2,8 @@
 # Builds one or more configurations of a federated benchmark, each into its own directory builds/<name>:
 #   <id>.bin       firmware per federate (id = last byte of its IP), as served by `linc-updater -multi-binary`
 #   <Program>.ulf  the configured source that was compiled
+#   prj.conf, channel.conf, zephyr.config
+#                  Kconfig of the Zephyr firmware: the project file, the channel overlay and the merged .config
 #   build.json     program, parameters, configured literals, versions, build id and the federates (id, IP,
 #                  instance, bank index, grandmaster), read by the metrics-collector (-build) and the analysis
 #
@@ -123,6 +125,12 @@ for DIR in $CONFIG_DIRS; do
                 -DLF_SHARED_FEDERATE_BUILD=ON -DNO_LFC=true -DLF_SRC_GEN_DIR=$PWD/$SRC_GEN \
                 -DBENCHMARK_BUILD_ID=${BUILD_ID} -DEXTRA_CONF_FILE=$KCONFIG
             CONFIGURED="true"
+            # Kconfig of this configuration next to the configured source: prj.conf, the channel overlay and the
+            # merged result that the firmware was built with (the shared build directory is overwritten by the
+            # next configuration).
+            cp prj.conf $DIR/prj.conf
+            cp $KCONFIG $DIR/channel.conf
+            cp $BUILD_DIR/zephyr/.config $DIR/zephyr.config
         fi
         time cmake --build $BUILD_DIR -j $(nproc)
         ID=$(jq -r .default_interface.ip_address $SRC_GEN/${fed}/federate.json | awk -F. '{print $NF}')
