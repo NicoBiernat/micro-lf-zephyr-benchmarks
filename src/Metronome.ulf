@@ -33,14 +33,25 @@ preamble {=
     #include "benchmark.h"
 =}
 
-@logging("INFO")
-@timeout(80s) // 10 s warmup + 140 beats of 500 ms (all parameters are set in Beat below)
-// @keepalive(true) // the conductor has no timer: without keepalive it would shut down at startup (starvation)
-federated reactor(n_federates: int = 1, warmup: time = 0s, period: time = 500ms, flash: time = 100ms, beats_per_bar: int = 4, lamps: bool = false) {
+@logging("WARN")
+// Safety net only: the run stops when the first beat federate has N_MEASUREMENTS beats (1000 x period: 100 s for the
+// benchmark, 500 s for the demo), below the 900-s task watchdog minus startup.
+@timeout(600s)
+// period: 100 ms for the benchmark (lamps = false: 1000 beats in 100 s); for the demo (lamps = true) use e.g.
+// period=500ms flash=100ms, so the beats can be seen.
+federated reactor(
+    n_federates: int = 1,
+    warmup: time = 0s,
+    period: time = 100ms,
+    flash: time = 50ms,
+    beats_per_bar: int = 4,
+    lamps: bool = false,
+    conductor_print: bool = false
+) {
 
     @clock_sync(grandmaster=true)
     @interface_coap(name="coap0", address="192.168.1.13")
-    conductor = new Conductor(warmup=warmup, period=period, beats_per_bar=beats_per_bar)
+    conductor = new Conductor(warmup=warmup, period=period, beats_per_bar=beats_per_bar, print=conductor_print)
 
     @maxwait(0) // never wait for the (unused) sync input, the beats are driven by the local timer only
     @interface_coap(name="coap0", address="192.168.1.17")
@@ -57,7 +68,8 @@ reactor Conductor(
     warmup: time = 0s,
     period: time = 500ms,
     
-    beats_per_bar: int = 4
+    beats_per_bar: int = 4,
+    print: bool = false
 ) {
     // only connected from the conductor to the beats, never set
     output sync_out: void
@@ -71,7 +83,9 @@ reactor Conductor(
     =}
 
     reaction(beat) {=
-        printf("%d\n", self->count + 1);
+        if (self->print) {
+            printf("%d\n", self->count + 1);
+        }
         self->count = (self->count + 1) % self->beats_per_bar;
     =}
 
@@ -162,7 +176,11 @@ reactor Beat(
 
         // lag = physical - logical (stored as latency relative to the logical time of the beat)
         instant_t logical = env->get_logical_time(env);
-        new_measurement(logical, physical, logical);
+        if (!new_measurement(logical, physical, logical)) {
+            printf("Benchmark done!\n");
+            record_shutdown_request(env); // see lf_main.c
+            env->request_shutdown(env, 0);
+        }
 
         lf_schedule(off, self->flash);
         self->count++;
