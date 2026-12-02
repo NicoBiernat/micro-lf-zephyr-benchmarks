@@ -29,7 +29,7 @@ preamble {=
 
 @timeout(120s) // safety net only (counts from the start tag): the source stops the run when new_measurement returns false (~1000 * period + RTT)
 @platform("zephyr")
-@logging("INFO")
+@logging("WARN")
 federated reactor(
     n_fwds: int = 1, // the chain has n_fwds + 1 forwarders
     warmup: time = 0s,

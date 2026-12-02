@@ -61,7 +61,7 @@ preamble {=
     _Static_assert(offsetof(chunk_t, rgb) == 8, "chunk_t layout differs between platforms");
 =}
 
-@logging("INFO")
+@logging("WARN")
 @timeout(550s) // safety net in case messages are lost
 federated reactor(
     n_receivers: int = 1,

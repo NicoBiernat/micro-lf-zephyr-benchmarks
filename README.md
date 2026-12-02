@@ -149,6 +149,24 @@ metrics-collector -build builds/Star-n_receivers=118-after=10ms -results results
 The collector writes the results to `<results>/<name>` (`-results`, default `results` relative to the working
 directory).
 
+To run several builds one after the other, use `scripts/run_benchmarks.py` on the server. Per build, it:
+- starts the collectors and the native federates;
+- updates the boards with one `linc-updater` per contiguous id range, and retries failed boards;
+- waits for all uploads and for every board to be back in linc;
+- stops everything again.
+
+```sh
+scripts/run_benchmarks.py builds/T1.3-Star-* --updater ~/linc-updater/linc-updater --private-key ~/linc-updater/private_key.pem
+```
+
+Build options that are not literals in the source:
+- `logging=WARN` sets the LF log level (it replaces `@logging`).
+- `clock_sync_period=2s` sets the clock-sync period of every federate.
+- `coap_send_queue=1` sets the CoAP send queue (default 4).
+
+All three are recorded in `build.json`, together with the versions of the template, reactor-uc and the patched
+Zephyr tree.
+
 `-e EXPERIMENT` tags the builds with an experiment of the run plan (stored in `build.json`, name prefix), e.g.
 `./build_benchmark.sh -e T1.3 Star n_receivers=1,15,118 after=0` builds `builds/T1.3-Star-n_receivers=1-after=0`, ...
 The analysis (`analysis/analyze.py`) groups the runs by it: `report.md` has one section per experiment with the

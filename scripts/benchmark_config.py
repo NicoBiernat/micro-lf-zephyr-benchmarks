@@ -14,6 +14,14 @@ A configuration sets values that are fixed at compile time:
 - addresses that follow a parameter: a line marked with `// address: <parameter>` gets the parameter's value as the
   last byte of its address string, e.g. `@interface_coap(name="coap0", address="192.168.1.14") // address:
   first_receiver_id`, so `first_receiver_id=13` sets the parameter and the address together.
+- build options that are not in the source as a literal (recorded in build.json like the others):
+  `logging=ERROR|WARN|INFO|LOG|DEBUG` replaces the `@logging("...")` of the federated reactor (default: its value),
+  and build_benchmark.sh compiles the runtime with this level (LF_LOG_LEVEL_ALL; the template's CMake default would
+  otherwise win in the shared build). `clock_sync_period=<time>` (default 1s) sets the period of the clock-sync
+  rounds of every federate: it adds `period = <ns>` to the instance's `@clock_sync(...)` or adds
+  `@clock_sync(period = <ns>)` (only if it differs from 1 s, so the default build is the unchanged source).
+  `coap_send_queue=<n>` (default 4) is the send queue of every CoAP channel (COAP_SEND_QUEUE_SIZE), e.g. 1 for
+  FullyConnected with 80 or more workers, which does not fit into RAM otherwise.
 - federates on a Linux host: `native_federates=<instance>[+<instance>...]` (default `none`) builds the listed
   instances for POSIX instead of Zephyr: it adds `@platform("NATIVE")` to the instantiation and gives its interface
   the host's address (NATIVE_HOST_IP). `+` separates several instances, because a comma means one build per value
@@ -174,6 +182,66 @@ def substitute_native(source, native, channel):
     return "".join(lines)
 
 
+LOGGING = re.compile(r'^(\s*@logging\(\s*")(\w+)("\s*\))', re.MULTILINE)
+LOG_LEVELS = ("ERROR", "WARN", "INFO", "LOG", "DEBUG")
+CLOCK_SYNC = re.compile(r"^(\s*)@clock_sync\(([^)]*)\)")
+DEFAULT_CLOCK_SYNC_PERIOD = "1s"
+DEFAULT_COAP_SEND_QUEUE = "4"  # the template's CMakeLists.txt default
+NS = {"ns": 1, "us": 10**3, "ms": 10**6, "s": 10**9, "min": 60 * 10**9}
+
+
+def time_ns(v):
+    m = re.fullmatch(r"(\d+)\s*(ns|us|ms|s|min)", v.strip())
+    if not m:
+        fail(f"clock_sync_period must be a time like 2s or 500ms, not {v}")
+    return int(m.group(1)) * NS[m.group(2)]
+
+
+def source_logging(source):
+    levels = [m.group(2) for m in LOGGING.finditer(source)]
+    if len(levels) != 1:
+        fail(f"expected one @logging(\"...\") annotation, found {len(levels)}")
+    return levels[0].upper()
+
+
+def substitute_logging(source, level):
+    if level.upper() not in LOG_LEVELS:
+        fail(f"logging must be one of {', '.join(LOG_LEVELS)}, not {level}")
+    return LOGGING.sub(lambda m: m.group(1) + level.upper() + m.group(3), source)
+
+
+def substitute_clock_sync_period(source, period):
+    """Sets the clock-sync period of every instantiation in the federated reactor (each is a federate)."""
+    ns = time_ns(period)
+    if ns == time_ns(DEFAULT_CLOCK_SYNC_PERIOD):
+        return source
+    _, end = header_span(source)
+    body_start = source.index("{", end)
+    depth, k = 1, body_start + 1
+    while depth:
+        depth += {"{": 1, "}": -1}.get(source[k], 0)
+        k += 1
+    first, last = source[:body_start].count("\n"), source[:k].count("\n")
+    lines = source.splitlines(keepends=True)
+    inst = re.compile(r"^(\s*)\w+\s*=\s*new\b")
+    for i in range(last, first, -1):  # backwards, so inserted lines do not shift the ones still to visit
+        m = inst.match(lines[i])
+        if not m:
+            continue
+        j, found = i - 1, False
+        while j > first and re.match(r"\s*(@|//)", lines[j]):
+            c = CLOCK_SYNC.match(lines[j])
+            if c:
+                args = [a for a in (x.strip() for x in c.group(2).split(",")) if a and not a.startswith("period")]
+                lines[j] = CLOCK_SYNC.sub(lambda _: f"{c.group(1)}@clock_sync({', '.join(args + [f'period = {ns}'])})",
+                                          lines[j], count=1)
+                found = True
+            j -= 1
+        if not found:
+            lines.insert(i, f"{m.group(1)}@clock_sync(period = {ns}) // clock_sync_period={period}\n")
+    return "".join(lines)
+
+
 def configurable(source):
     """{key: (default value, [(start, end)])} of all parameters, marked literals, the channel and the native
     federates."""
@@ -183,6 +251,9 @@ def configurable(source):
             fail(f"`address: {param}` does not name a parameter of the federated reactor")
     keys["channel"] = (source_channel(source), [])
     keys["native_federates"] = ("none", [])
+    keys["logging"] = (source_logging(source), [])
+    keys["clock_sync_period"] = (DEFAULT_CLOCK_SYNC_PERIOD, [])
+    keys["coap_send_queue"] = (DEFAULT_COAP_SEND_QUEUE, [])
     for key, spans in markers(source).items():
         values = {source[s:e] for s, e in spans}
         if len(values) != 1:
@@ -203,6 +274,12 @@ def substitute(source, keys, values):
         source = source[:s] + v + source[e:]
     source = substitute_addresses(source, values)
     source = substitute_native(source, values.get("native_federates", "none"), channel)
+    if "logging" in values:
+        source = substitute_logging(source, values["logging"])
+    if "clock_sync_period" in values:
+        source = substitute_clock_sync_period(source, values["clock_sync_period"])
+    if not re.fullmatch(r"[1-9]\d*", values.get("coap_send_queue", DEFAULT_COAP_SEND_QUEUE)):
+        fail(f"coap_send_queue must be a positive integer, not {values['coap_send_queue']}")
     if "channel" in values:
         source = INTERFACE.sub(lambda m: f'{m.group(1)}@interface_{channel}(name="{channel}0"', source)
     return source
@@ -227,6 +304,24 @@ def git_version(path):
         return head + ("+dirty" if dirty else "")
     except (OSError, subprocess.CalledProcessError):
         return None
+
+
+def zephyr_version(path):
+    """Revision of the Zephyr tree and a hash of its local changes (the patches in patches/ are applied to it, so it
+    is dirty by design): tracked changes (git diff) plus the contents of the untracked files. Also the hash of every
+    patch file, to see which patch versions the tree should contain."""
+    try:
+        run = lambda *a: subprocess.run(["git", "-C", str(path), *a], capture_output=True, check=True).stdout
+        head = run("rev-parse", "--short", "HEAD").decode().strip()
+        tag = subprocess.run(["git", "-C", str(path), "describe", "--tags", "--always"], capture_output=True,
+                             text=True).stdout.strip()
+        h = hashlib.sha256(run("diff", "HEAD"))
+        for f in sorted(run("ls-files", "--others", "--exclude-standard").decode().split()):
+            h.update(f.encode() + b"\0" + (path / f).read_bytes())
+    except (OSError, subprocess.CalledProcessError):
+        return {}
+    patches = {p.name: hashlib.sha256(p.read_bytes()).hexdigest()[:12] for p in sorted((ROOT / "patches").glob("*.patch"))}
+    return {"zephyr": f"{tag} ({head})", "zephyr_changes": h.hexdigest()[:12], "zephyr_patches": patches}
 
 
 def expand(args):
@@ -259,11 +354,14 @@ def expand(args):
         if k not in keys:
             fail(f"unknown key {k}; configurable: {', '.join(keys)}")
         given[k] = [x.strip() for x in v.split(",")]
+        if k == "logging":
+            given[k] = [x.upper() for x in given[k]]
 
     built = datetime.now().astimezone().isoformat(timespec="seconds")
     versions = {"lf-zephyr-uc-template": git_version(ROOT)}
     if os.environ.get("REACTOR_UC_PATH"):
         versions["reactor-uc"] = git_version(os.environ["REACTOR_UC_PATH"])
+    versions.update(zephyr_version(ROOT / "deps" / "zephyr"))
 
     for combination in itertools.product(*given.values()):
         values = dict(zip(given, combination))

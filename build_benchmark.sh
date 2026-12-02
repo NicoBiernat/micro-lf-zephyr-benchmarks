@@ -73,6 +73,10 @@ echo "$CONFIG_DIRS"
 for DIR in $CONFIG_DIRS; do
     echo "=== $DIR ==="
     BUILD_ID=$(jq -r .build_id $DIR/build.json)
+    # Build options of the configuration (see scripts/benchmark_config.py). Passed on every configure: the shared build
+    # directory's CMake cache would otherwise keep the value of the previous configuration.
+    LOG_LEVEL=LF_LOG_LEVEL_$(jq -r .config.logging $DIR/build.json)
+    COAP_SEND_QUEUE_SIZE=$(jq -r .config.coap_send_queue $DIR/build.json)
 
     # lfc generates the configured source into src-gen/<path of the source>/<Program>.
     SRC_GEN=src-gen/$DIR/${LF_MAIN}
@@ -101,7 +105,7 @@ for DIR in $CONFIG_DIRS; do
         echo "Building ${LF_MAIN}_$fed ($DIR) for POSIX..."
         NATIVE_BUILD_DIR=build/${LF_MAIN}-benchmark-native/${fed}
         time cmake -S native -B $NATIVE_BUILD_DIR -DLF_SRC_GEN_DIR=$PWD/$SRC_GEN -DFEDERATE=${fed} \
-            -DBENCHMARK_BUILD_ID=${BUILD_ID}
+            -DBENCHMARK_BUILD_ID=${BUILD_ID} -DLOG_LEVEL=${LOG_LEVEL}
         time cmake --build $NATIVE_BUILD_DIR -j $(nproc)
         ID=$(jq -r .default_interface.ip_address $SRC_GEN/${fed}/federate.json | awk -F. '{print $NF}')
         cp $NATIVE_BUILD_DIR/app $DIR/${ID}-${fed}
@@ -123,7 +127,8 @@ for DIR in $CONFIG_DIRS; do
             # code and the build id change (only benchmark.c is recompiled for the id).
             time cmake -B $BUILD_DIR -G Ninja -DLF_MAIN=${LF_MAIN} -DFEDERATE=${FIRST} \
                 -DLF_SHARED_FEDERATE_BUILD=ON -DNO_LFC=true -DLF_SRC_GEN_DIR=$PWD/$SRC_GEN \
-                -DBENCHMARK_BUILD_ID=${BUILD_ID} -DEXTRA_CONF_FILE=$KCONFIG
+                -DBENCHMARK_BUILD_ID=${BUILD_ID} -DEXTRA_CONF_FILE=$KCONFIG \
+                -DLOG_LEVEL=${LOG_LEVEL} -DCOAP_SEND_QUEUE_SIZE=${COAP_SEND_QUEUE_SIZE}
             CONFIGURED="true"
             # Kconfig of this configuration next to the configured source: prj.conf, the channel overlay and the
             # merged result that the firmware was built with (the shared build directory is overwritten by the

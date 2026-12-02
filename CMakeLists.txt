@@ -3,7 +3,6 @@ cmake_minimum_required(VERSION 3.20.0)
 set(PLATFORM "ZEPHYR" CACHE STRING "Platform to target")
 set(BOARD "w5500_evb_pico")
 set(CUSTOM_MAIN ${CMAKE_CURRENT_SOURCE_DIR}/src/lf_main.c)
-set(COAP_SEND_QUEUE_SIZE 1) # TODO: remove for any benchmark other than FullyConnected with > ~78 workers
 add_compile_options(-fstack-usage)
 
 if (NOT DEFINED LF_MAIN)
@@ -125,6 +124,7 @@ if (TARGET reactor-uc)
   target_compile_definitions(reactor-uc PUBLIC COAP_UDP_IP_CHANNEL_MAX_MESSAGE_SIZE=96)
   # Messages per channel that are sent without waiting for the previous ACK (98 B each per channel). A lost message
   # or ACK only blocks the runtime once the queue is full. FullyConnected (120 peers) needs 1 to fit into RAM.
+  # build_benchmark.sh passes the coap_send_queue of the configuration (1 for FullyConnected with >= 80 workers)
   if (NOT DEFINED COAP_SEND_QUEUE_SIZE)
     set(COAP_SEND_QUEUE_SIZE 4)
   endif()

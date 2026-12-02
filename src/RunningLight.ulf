@@ -37,7 +37,7 @@ preamble {=
  */
 @timeout(60s) // a demo run; the source also stops the run when new_measurement returns false
 @platform("zephyr")
-@logging("INFO")
+@logging("WARN")
 federated reactor(
     n_fwds: int = 1,
     delay: time = 100ms,
