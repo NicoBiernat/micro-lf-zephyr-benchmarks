@@ -156,11 +156,12 @@ To run several builds one after the other, use `scripts/run_benchmarks.py` on th
 - stops everything again.
 
 ```sh
-scripts/run_benchmarks.py builds/T1.3-Star-* --updater ~/linc-updater/linc-updater --private-key ~/linc-updater/private_key.pem
+LINC_UPDATER_DIR=~/linc-updater scripts/run_benchmarks.py builds/T1.3-Star-*   # see its --help for what the server needs
 ```
 
 Build options that are not literals in the source:
-- `logging=WARN` sets the LF log level (it replaces `@logging`).
+- `logging=WARN` sets the LF log level (it replaces `@logging`). `logging=OFF` also silences the boards completely:
+  no network or UART log, `printf` compiled out.
 - `clock_sync_period=2s` sets the clock-sync period of every federate.
 - `coap_send_queue=1` sets the CoAP send queue (default 4).
 
