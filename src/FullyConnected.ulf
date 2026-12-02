@@ -102,8 +102,10 @@ reactor Worker(bank_index: int = 0, n_workers: int = 2, warmup: time = 0s, perio
             self->rounds++;
             self->round_sent = ping.sent;
             self->pongs = 0;
-            for (int i = 0; i < self->n_workers; i++) {
-                if (i != self->bank_index) lf_set(out[i], ping);
+            // Rotated send order: worker i sends to i + 1, i + 2, ..., i + n - 1 (mod n, wrapping from n - 1 to 0), so
+            // no worker is always the last one to get its ping (the runtime sends in the order of lf_set).
+            for (int k = 1; k < self->n_workers; k++) {
+                lf_set(out[(self->bank_index + k) % self->n_workers], ping);
             }
         } else {
             lf_set(out[(self->bank_index + self->next) % self->n_workers], ping);
@@ -115,7 +117,9 @@ reactor Worker(bank_index: int = 0, n_workers: int = 2, warmup: time = 0s, perio
         instant_t logical = env->get_logical_time(env);
         instant_t physical = env->get_physical_time(env);
         tag_t tag = env->scheduler->current_tag(env->scheduler);
-        for (int i = 0; i < self->n_workers; i++) {
+        // Same rotated order as the pings: the pongs to several pings that arrived together are sent i + 1, i + 2, ...
+        for (int k = 1; k < self->n_workers; k++) {
+            int i = (self->bank_index + k) % self->n_workers;
             if (!lf_is_present(in[i])) continue;
 
             // Without a tardy handler, a late message is processed here at a later tag than intended
