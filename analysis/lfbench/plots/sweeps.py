@@ -31,14 +31,14 @@ VS_N = [
     ("tardy", [("tardy_fraction", "", "-")], "tardy inputs per measurement"),
     ("incomplete_rounds", [("incomplete_round_fraction", "", "-")], "incomplete rounds (not within the period)"),
 ]
-VS_N_FIXED = ["channel", "after_ms", "maxwait_ms", "sender_maxwait_ms", "reply_after_ms", "period_ms", "to_all", "replies"]
+VS_N_FIXED = ["channel", "native_federates", "after_ms", "maxwait_ms", "sender_maxwait_ms", "reply_after_ms", "to_all", "replies"]  # not the period: it grows with n in T1.3 and T2.3
 
 # Saturation: lines vs. the period at a fixed n (T2.2)
 VS_PERIOD = [
     ("lag", _quantiles("lag"), "lag [µs]"),
     ("lag_trend", [("lag_trend_us_per_s", "", "-")], "lag trend [µs/s]"),
 ]
-VS_PERIOD_FIXED = ["channel", "n", "after_ms", "maxwait_ms", "sender_maxwait_ms", "reply_after_ms", "to_all", "replies"]
+VS_PERIOD_FIXED = ["channel", "native_federates", "n", "after_ms", "maxwait_ms", "sender_maxwait_ms", "reply_after_ms", "to_all", "replies"]
 
 # Fan-in (Star with replies, T2.5): lines vs. the sender's maxwait W_s
 VS_SENDER_MAXWAIT = [

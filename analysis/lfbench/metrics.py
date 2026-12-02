@@ -12,7 +12,7 @@ from .runtime import runtime_table
 from .shutdown import missing_shutdown, shutdown_delay, shutdown_table
 
 META_KEYS = ["experiment", "benchmark", "n", "channel", "after_ms", "maxwait_ms", "sender_maxwait_ms", "reply_after_ms", "period_ms", "to_all",
-             "replies", "label"]
+             "replies", "clock_sync_period_ms", "native_federates", "coap_send_queue", "logging", "label"]
 
 
 def stats_us(values, prefix, which=("p50", "p99", "max")):
