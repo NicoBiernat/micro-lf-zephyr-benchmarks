@@ -121,12 +121,14 @@ static void print_net_diagnostics(void) {
 }
 #endif
 
-// Temporary startup diagnostics (large stars, Metronome n = 118): every NET_MONITOR_PERIOD_MS, print the current and
-// maximum use of the network packet/buffer pools, the stack's drop counters and the CoAP channel summary
-// (COAPMON lines, see CoapUdpIpChannel_log_summary). The thread is cooperative with the highest priority, so it still
-// reports when the runtime (main thread, priority 0) or the network threads hog the CPU. Set to 0 to disable.
+// Diagnostics for debugging only (off in the benchmark runs, where it would add log traffic and preempt the runtime
+// every period; the CoAP totals and the CPU time are uploaded in the runtime record instead): every
+// NET_MONITOR_PERIOD_MS, print the current and maximum use of the network packet/buffer pools, the stack's drop
+// counters, the CoAP channel summary (COAPMON lines, see CoapUdpIpChannel_log_summary) and CLKMON. The thread is
+// cooperative with the highest priority, so it still reports when the runtime (main thread, priority 0) or the network
+// threads hog the CPU. E.g. 1000 to enable.
 #ifndef NET_MONITOR_PERIOD_MS
-#define NET_MONITOR_PERIOD_MS 1000
+#define NET_MONITOR_PERIOD_MS 0
 #endif
 
 #if NET_MONITOR_PERIOD_MS > 0
