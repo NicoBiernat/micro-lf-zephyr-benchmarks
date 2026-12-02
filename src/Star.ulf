@@ -60,7 +60,7 @@ preamble {=
 =}
 
 @logging("INFO")
-@timeout(310s) // safety net in case messages are lost
+@timeout(550s) // safety net in case messages are lost
 federated reactor(
     n_receivers: int = 1,
     warmup: time = 0s,

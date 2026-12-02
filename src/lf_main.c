@@ -43,8 +43,9 @@ LOG_MODULE_REGISTER(BENCHMARK);
 // #include "lamps.c"
 // #include "benchmark.c"
 
-// TODO: temporarily reduced timeout for testing
-static const uint32_t TIMEOUT_SEC = 600; // 600s = 10 min
+// Never fed (see below): resets the board TIMEOUT_SEC after boot at the latest, so it covers startup (up to ≈ 70 s at
+// n ≈ 118) + the longest run (FullyConnected to_all: 1000 rounds of up to 650 ms) + the upload.
+static const uint32_t TIMEOUT_SEC = 900; // 900s = 15 min
 
 #if defined(CONFIG_COAP)
 #include <zephyr/net/coap.h>
