@@ -22,47 +22,63 @@
  * Topology: the conductor is the clock-sync grandmaster and connected to every beat federate (star),
  * so every federate is exactly one hop away from the grandmaster. The connection only exists to make
  * the federates neighbors for the startup and clock-sync protocols; it never carries a message.
+ * The conductor does not play itself (no beats, no lamps, no measurements): like a real conductor it
+ * only keeps the time, so the clock-sync load of the grandmaster does not show up as late beats of
+ * one player. Its room stays dark in the demo; put it on a controller without lamps (or on the
+ * server) to use every room.
  */
 
 preamble {=
     // benchmark.h provides new_measurement() and print_measurements() (implemented in lf_main.c)
     #include "benchmark.h"
-    #include <zephyr/kernel.h>
-    #include <zephyr/drivers/gpio.h>
-
-    #define MARKER_PIN 28
-
-    static const struct gpio_dt_spec metronome_led = GPIO_DT_SPEC_GET(DT_ALIAS(led0), gpios);
-    static const struct device *const metronome_gpio = DEVICE_DT_GET(DT_NODELABEL(gpio0));
-
-    #include "lamps.h"
-    #include "lighthouse_windows.h"
-
-    static inline void lamps_set(bool on, bool accent) {
-        if (!on) {
-            lamps_set_all(0, 0, 0);
-        } else if (accent) {
-            lamps_set_all(255, 255, 255);
-        } else {
-            lamps_set_all(255, 120, 0);
-        }
-    }
 =}
 
 @logging("INFO")
 @timeout(80s) // 10 s warmup + 140 beats of 500 ms (all parameters are set in Beat below)
-federated reactor(n_federates: int = 1, lamps: bool = false) {
+// @keepalive(true) // the conductor has no timer: without keepalive it would shut down at startup (starvation)
+federated reactor(n_federates: int = 1, warmup: time = 0s, period: time = 500ms, flash: time = 100ms, beats_per_bar: int = 4, lamps: bool = false) {
 
     @clock_sync(grandmaster=true)
     @interface_coap(name="coap0", address="192.168.1.13")
-    conductor = new Beat(lamps = lamps)
+    conductor = new Conductor(warmup=warmup, period=period, beats_per_bar=beats_per_bar)
 
     @maxwait(0) // never wait for the (unused) sync input, the beats are driven by the local timer only
-    @interface_coap(name="coap0", address="192.168.1.14")
-    beats = new[n_federates] Beat(lamps = lamps)
+    @interface_coap(name="coap0", address="192.168.1.17")
+    beats = new[n_federates] Beat(warmup=warmup, period=period, flash=flash, beats_per_bar=beats_per_bar, lamps = lamps)
 
     // star from the conductor to all beats (for startup and clock sync only, no messages are sent)
     (conductor.sync_out)+ -> beats.sync
+}
+
+/**
+ * Keeps the time: the clock-sync grandmaster, connected to every beat federate, but it does not play.
+ */
+reactor Conductor(
+    warmup: time = 0s,
+    period: time = 500ms,
+    
+    beats_per_bar: int = 4
+) {
+    // only connected from the conductor to the beats, never set
+    output sync_out: void
+    timer beat(warmup, period)
+
+    state count: int = 0
+
+    reaction(startup) {=
+        record_startup(env); // federation startup time, see lf_main.c
+        printf("Metronome: conductor (clock-sync grandmaster, does not play)\n");
+    =}
+
+    reaction(beat) {=
+        printf("%d\n", self->count + 1);
+        self->count = (self->count + 1) % self->beats_per_bar;
+    =}
+
+    reaction(shutdown) {=
+        record_shutdown(env); // federation shutdown time, see lf_main.c
+        printf("Metronome: conductor shutdown\n");
+    =}
 }
 
 /**
@@ -81,10 +97,30 @@ reactor Beat(
     beats_per_bar: int = 4,
     lamps: bool = false
 ) {
+    preamble{=
+        #include <zephyr/kernel.h>
+        #include <zephyr/drivers/gpio.h>
+
+        #define MARKER_PIN 28
+
+        static const struct gpio_dt_spec metronome_led = GPIO_DT_SPEC_GET(DT_ALIAS(led0), gpios);
+        static const struct device *const metronome_gpio = DEVICE_DT_GET(DT_NODELABEL(gpio0));
+
+        #include "lamps.h"
+        #include "lighthouse_windows.h"
+
+        static inline void lamps_set(bool on, bool accent) {
+            if (!on) {
+                lamps_set_all(0, 0, 0);
+            } else if (accent) {
+                lamps_set_all(255, 255, 255);
+            } else {
+                lamps_set_all(255, 120, 0);
+            }
+        }
+    =}
     // only used to connect the federates, never set
     input sync: void
-    // only connected from the conductor to the beats, never set
-    output sync_out: void
 
     timer beat(warmup, period)
     logical action off
@@ -128,8 +164,7 @@ reactor Beat(
         instant_t logical = env->get_logical_time(env);
         new_measurement(logical, physical, logical);
 
-        // accented beats stay on twice as long
-        lf_schedule(off, accent ? 2 * self->flash : self->flash);
+        lf_schedule(off, self->flash);
         self->count++;
     =}
 
