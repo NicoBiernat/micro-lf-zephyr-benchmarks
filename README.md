@@ -156,7 +156,7 @@ To run several builds one after the other, use `scripts/run_benchmarks.py` on th
 - stops everything again.
 
 ```sh
-LINC_UPDATER_DIR=~/linc-updater scripts/run_benchmarks.py builds/T1.3-Star-*   # see its --help for what the server needs
+./run_benchmarks.py builds/T1.3-Star-*   # metrics-collector, log-collector, linc-updater and the key next to it; see --help
 ```
 
 Build options that are not literals in the source:
@@ -164,6 +164,8 @@ Build options that are not literals in the source:
   no network or UART log, `printf` compiled out.
 - `clock_sync_period=2s` sets the clock-sync period of every federate.
 - `coap_send_queue=1` sets the CoAP send queue (default 4).
+- `clock_sync_star=false` (LatencyChain) removes the clock-sync star: the plain chain. Generally, a line marked
+  `// switch: <key>` is commented out with `<key>=false`.
 
 All three are recorded in `build.json`, together with the versions of the template, reactor-uc and the patched
 Zephyr tree.

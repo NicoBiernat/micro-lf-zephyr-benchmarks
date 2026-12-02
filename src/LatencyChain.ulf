@@ -58,8 +58,9 @@ federated reactor(
     @buffer(8)
     last.out ~> srcdst.in // physical: tagged at arrival, never late
 
-    // star from srcdst to all forwarders (for startup, clock sync and shutdown only, no messages are sent)
-    (srcdst.sync_out)+ -> fwds.sync, last.sync
+    // star from srcdst to all forwarders (for startup, clock sync and shutdown only, no messages are sent).
+    // clock_sync_star=false removes it: the plain chain, whose clock-sync tree follows the chain (comparison runs).
+    (srcdst.sync_out)+ -> fwds.sync, last.sync // switch: clock_sync_star
 }
 
 reactor Forwarder(bank_index: int = 0) {

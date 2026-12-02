@@ -23,6 +23,8 @@ A configuration sets values that are fixed at compile time:
   `@clock_sync(period = <ns>)` (only if it differs from 1 s, so the default build is the unchanged source).
   `coap_send_queue=<n>` (default 4) is the send queue of every CoAP channel (COAP_SEND_QUEUE_SIZE), e.g. 1 for
   FullyConnected with 80 or more workers, which does not fit into RAM otherwise.
+- optional lines: a line marked with `// switch: <key>` is kept with `<key>=true` (default) and commented out with
+  `<key>=false`, e.g. the clock-sync star of LatencyChain (`clock_sync_star=false` builds the plain chain).
 - federates on a Linux host: `native_federates=<instance>[+<instance>...]` (default `none`) builds the listed
   instances for POSIX instead of Zephyr: it adds `@platform("NATIVE")` to the instantiation and gives its interface
   the host's address (NATIVE_HOST_IP). `+` separates several instances, because a comma means one build per value
@@ -60,6 +62,7 @@ TIME_UNITS = r"(?:nsecs?|ns|usecs?|us|msecs?|ms|secs?|seconds?|s|mins?|minutes?|
 # A number with an optional time unit, or forever/never, that is not part of an identifier, a string or an address.
 LITERAL = re.compile(rf"(?<![\w.\"])(?:\d+(?:\.\d+)?(?:\s*{TIME_UNITS})?|forever|never)(?![\w.\"])")
 MARKER = re.compile(r"//.*\bconfig:\s*(\w+)")
+SWITCH_MARKER = re.compile(r"//.*\bswitch:\s*(\w+)")
 ADDRESS_MARKER = re.compile(r"//.*\baddress:\s*(\w+)")
 ADDRESS = re.compile(r'(address\s*=\s*"\d+\.\d+\.\d+\.)(\d+)(")')
 NATIVE_HOST_IP = "192.168.0.1"  # the Lighthouse VM, which also runs the metrics-collector
@@ -245,6 +248,29 @@ def substitute_clock_sync_period(source, period):
     return "".join(lines)
 
 
+def switch_markers(source):
+    """{key: [line index]} of the lines marked with `switch: <key>`."""
+    found = {}
+    for i, line in enumerate(source.splitlines()):
+        m = SWITCH_MARKER.search(line)
+        if m:
+            found.setdefault(m.group(1), []).append(i)
+    return found
+
+
+def substitute_switches(source, values):
+    """Comments out the lines of every switch whose value is false."""
+    lines = source.splitlines(keepends=True)
+    for key, indices in switch_markers(source).items():
+        v = values.get(key, "true")
+        if v not in ("true", "false"):
+            fail(f"{key} is a switch: true or false, not {v}")
+        if v == "false":
+            for i in indices:
+                lines[i] = re.sub(r"^(\s*)", lambda m: m.group(1) + f"// ({key}=false) ", lines[i], count=1)
+    return "".join(lines)
+
+
 def configurable(source):
     """{key: (default value, [(start, end)])} of all parameters, marked literals, the channel and the native
     federates."""
@@ -257,6 +283,10 @@ def configurable(source):
     keys["logging"] = (source_logging(source), [])
     keys["clock_sync_period"] = (DEFAULT_CLOCK_SYNC_PERIOD, [])
     keys["coap_send_queue"] = (DEFAULT_COAP_SEND_QUEUE, [])
+    for key in switch_markers(source):
+        if key in keys:
+            fail(f"`switch: {key}` has the name of another key")
+        keys[key] = ("true", [])
     for key, spans in markers(source).items():
         values = {source[s:e] for s, e in spans}
         if len(values) != 1:
@@ -276,6 +306,7 @@ def substitute(source, keys, values):
     for s, e, v in spans:
         source = source[:s] + v + source[e:]
     source = substitute_addresses(source, values)
+    source = substitute_switches(source, values)
     source = substitute_native(source, values.get("native_federates", "none"), channel)
     if "logging" in values:
         source = substitute_logging(source, values["logging"])

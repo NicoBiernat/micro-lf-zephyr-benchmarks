@@ -8,12 +8,12 @@ server, in any directory (Python >= 3.8, standard library only):
     builds/<name>/                     the build directories: <id>.bin, build.json, native executables <id>-<federate>
                                        (dynamically linked against the build host's glibc: check that the server's is
                                        not older, e.g. with `objdump -T <exe> | grep GLIBC_`)
-    metrics-collector, log-collector   the Go tools (--collector / --log-collector, METRICS_COLLECTOR / LOG_COLLECTOR,
-                                       or in PATH)
-    linc-updater + its private key     in --updater-dir (LINC_UPDATER_DIR); it runs there with `sudo -n` (TFTP port 69,
-                                       so sudo must not ask for a password) and the flags of UPDATER_ARGS
+    metrics-collector, log-collector,  next to this script by default (--collector, --log-collector, --updater,
+    linc-updater,                      --private-key to use other paths). linc-updater runs in its own directory with
+    linc-boot-private-key.pem          `sudo -n` (TFTP port 69, so sudo must not ask for a password) and the flags of
+                                       UPDATER_ARGS
 
-    LINC_UPDATER_DIR=~/linc-updater ./run_benchmarks.py builds/T1.1-LatencyChain-* builds/T1.3-Star-n_receivers=15
+    ./run_benchmarks.py builds/T1.1-LatencyChain-* builds/T1.3-Star-n_receivers=15
 
 The results go to ./results/<name> (--results), the logs of every run to ./run-logs/<run>/ (--logs).
 
@@ -41,7 +41,6 @@ import argparse
 import json
 import os
 import re
-import shutil
 import signal
 import socket
 import subprocess
@@ -50,7 +49,6 @@ import time
 from datetime import datetime
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parent.parent
 BOARD_PREFIX = "192.168.1."
 LINC_PORT = 80
 GET_VERSION = bytes([0x01, 0x00, 0x01])
@@ -60,12 +58,7 @@ UPDATER_ARGS = ["-tftp=true", "-send-update-command=true", "-nonce-in-filename=t
                 "-update-only-version", "11", "-run-from-dfu=true"]
 
 
-def tool(env, name):
-    """A Go tool of this repository: $env, else <template>/<name>/<name> if built there, else <name> in PATH."""
-    if os.environ.get(env):
-        return os.environ[env]
-    local = ROOT / name / name
-    return str(local) if local.exists() else name
+HERE = Path(__file__).resolve().parent  # the tools and the key are expected next to this script
 
 
 def log(msg):
@@ -335,16 +328,12 @@ def main():
     ap.add_argument("builds", nargs="+", type=Path, help="build directories of build_benchmark.sh, run in this order")
     ap.add_argument("--results", default="results", help="base directory of the results (metrics-collector -results)")
     ap.add_argument("--logs", default="run-logs", help="base directory of the logs of every run")
-    ap.add_argument("--collector", default=tool("METRICS_COLLECTOR", "metrics-collector"),
-                    help="metrics-collector binary (env METRICS_COLLECTOR; default: next to this script's template "
-                         "directory, else in PATH)")
-    ap.add_argument("--log-collector", default=tool("LOG_COLLECTOR", "log-collector"),
-                    help="network log collector (env LOG_COLLECTOR), '' to not start one (e.g. if one runs already "
-                         "on port 59072)")
-    ap.add_argument("--updater-dir", default=os.environ.get("LINC_UPDATER_DIR", "."),
-                    help="directory of linc-updater and its key (env LINC_UPDATER_DIR); the updater runs there")
-    ap.add_argument("--updater", default="./linc-updater", help="linc-updater, relative to --updater-dir")
-    ap.add_argument("--private-key", default="linc-boot-private-key.pem", help="relative to --updater-dir")
+    ap.add_argument("--collector", default=str(HERE / "metrics-collector"), help="metrics-collector binary")
+    ap.add_argument("--log-collector", default=str(HERE / "log-collector"),
+                    help="network log collector, '' to not start one (e.g. if one runs already on port 59072)")
+    ap.add_argument("--updater", default=str(HERE / "linc-updater"), help="linc-updater binary (runs in its directory)")
+    ap.add_argument("--private-key", default=str(HERE / "linc-boot-private-key.pem"),
+                    help="private key of linc-boot updates")
     ap.add_argument("--no-sudo", dest="sudo", action="store_false",
                     help="run linc-updater without sudo (it needs root for the TFTP port 69)")
     ap.add_argument("--updater-arg", action="append", default=None,
@@ -361,11 +350,11 @@ def main():
     args = ap.parse_args()
     if args.updater_arg is None:
         args.updater_arg = UPDATER_ARGS
-    if not (Path(args.updater_dir) / args.updater).exists():
-        ap.error(f"{args.updater} not found in {args.updater_dir} (set --updater-dir or LINC_UPDATER_DIR)")
-    for t in (args.collector, args.log_collector):
-        if t and not Path(t).exists() and not shutil.which(t):
+    for t in (args.collector, args.log_collector, args.updater, args.private_key):
+        if t and not Path(t).exists():
             ap.error(f"{t} not found (see --help)")
+    args.updater, args.private_key = str(Path(args.updater).resolve()), str(Path(args.private_key).resolve())
+    args.updater_dir = str(Path(args.updater).parent)
     for b in args.builds:
         if not (b / "build.json").exists():
             ap.error(f"{b} has no build.json")
