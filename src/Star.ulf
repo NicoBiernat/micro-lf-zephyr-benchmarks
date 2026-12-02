@@ -20,14 +20,16 @@
  * The benchmark stops as soon as one receiver has recorded N_MEASUREMENTS chunks.
  *
  * With replies = true, the benchmark also measures fan-in (aggregation): every receiver answers each chunk
- * with a reply (`after 0`). All replies to one frame carry the same tag, so the replies that arrive on time
- * are all present in one invocation of the sender's reply reaction. If all n are on time, the aggregate is
- * complete and the sender records the round trip (on its own clock, no clock sync needed); otherwise the
- * aggregate is incomplete (frames - sender measurements) and every late reply is recorded with new_tardy.
- * The sender's @maxwait W_s decides how long it waits for missing replies: completeness vs. latency of the
- * aggregate. Note: the sender waits W_s at EVERY tag at which it has an event while a reply input is still
- * unknown, so W_s also delays every frame; a chunk is only on time if A > W_s + latency. Keep W_s = 0 when
- * replies = false. The reply connections exist (and use the sender's RAM) also with replies = false.
+ * with a reply, delayed by D (`reply_after`). All replies to one frame carry the same tag k * period + A + D,
+ * so the replies that arrive before that time are all present in one invocation of the sender's reply
+ * reaction. If all n are on time, the aggregate is complete and the sender records the round trip (on its own
+ * clock, no clock sync needed); otherwise the aggregate is incomplete (frames - sender measurements) and every
+ * late reply is recorded with new_tardy. D is the aggregation window: completeness vs. latency of the
+ * aggregate. Keep D < period (one pending reply per connection).
+ * The sender's @maxwait W_s is the other way to wait for missing replies, but the sender waits W_s at EVERY
+ * tag at which it has an event while a reply input is still unknown, so W_s also delays every frame (a chunk
+ * is then only on time if A > W_s + latency). Use D with W_s = 0 instead. The reply connections exist (and use
+ * the sender's RAM) also with replies = false.
  *
  * With lamps = true, the program is also the Lighthouse demo: the sender fills the chunks with a frame
  * (a bar that moves down the building by one floor per frame) and every receiver shows its chunk on its
@@ -89,8 +91,10 @@ federated reactor(
     // with the same key, so build_benchmark.sh (after=...) always sets both.
     sender.out -> receivers.in after 10ms // config: after
 
-    // fan-in (only used with replies = true)
-    receivers.reply -> sender.reply after 0
+    // fan-in (only used with replies = true). D = reply_after: the replies to frame k carry the tag k * period + A + D,
+    // so the sender aggregates them at that logical time; replies that arrive later are late. Keep D < period
+    // (one pending reply per connection) and sender_maxwait = 0 (W_s also delays every frame, see above).
+    receivers.reply -> sender.reply after 0 // config: reply_after
 }
 
 reactor Sender(

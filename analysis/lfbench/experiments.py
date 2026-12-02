@@ -282,28 +282,21 @@ def t23_findings(d, _):
 
 def t25_findings(d, _):
     out = []
-    for ws, g in d.groupby("sender_maxwait_ms", dropna=False):
-        out.append(f"W_s = {fmt(ws)} ms: complete aggregates {fmt(_q(g, 'completeness'))} of the frames, late "
-                   f"replies {fmt(_q(g, 'late_reply_fraction'))} per reply, aggregate lag p99 "
-                   f"{fmt(_q(g, 'aggregate_lag_p99_us'))} µs, receivers' latency p50 {fmt(_q(g, 'metric_p50_us'))} "
-                   "µs (≈ A − W_s).")
+    d = d.assign(reply_after_ms=d.get("reply_after_ms", 0), sender_maxwait_ms=d.get("sender_maxwait_ms", 0))
+    for (n, dd, ws), g in d.groupby(["n", "reply_after_ms", "sender_maxwait_ms"], dropna=False):
+        out.append(f"n = {fmt(n)}, D = {fmt(dd)} ms, W_s = {fmt(ws)} ms: complete aggregates "
+                   f"{fmt(_q(g, 'completeness'))} of the frames, late replies {fmt(_q(g, 'late_reply_fraction'))} per "
+                   f"reply, aggregate lag p99 {fmt(_q(g, 'aggregate_lag_p99_us'))} µs, receivers' latency p50 "
+                   f"{fmt(_q(g, 'metric_p50_us'))} µs.")
     return out
 
 
 def t25_next(d, all_runs):
     if d.empty:
-        return ["T2.5, first run (W_s = 0):",
-                "`./build_benchmark.sh -e T2.5 Star n_receivers=118 replies=true after=50ms period=100ms "
-                "sender_maxwait=0`"]
-    w0 = d[d["sender_maxwait_ms"].fillna(0) == 0]
-    if w0.empty or d["sender_maxwait_ms"].nunique() > 1:
-        return []
-    s50, s99 = _q(w0, "spread_p50_us"), _q(w0, "spread_p99_us")
-    return [f"T2.5 grid (W_s ∈ p50/p99 of the reply arrival spread, estimated by the spread of the chunk arrivals at "
-            f"the receivers, {fmt(s50)}/{fmt(s99)} µs: the replies are sent on arrival; check the completeness and "
-            "go larger if it stays low):",
-            f"`./build_benchmark.sh -e T2.5 Star n_receivers={fmt(w0['n'].max())} replies=true after=50ms "
-            f"period=100ms sender_maxwait={literal_us(s50)},{literal_us(s99)}`"]
+        return ["T2.5 (aggregation window D = reply_after, W_s = 0; D < period):",
+                "`./build_benchmark.sh -e T2.5 Star n_receivers=15 replies=true after=0 sender_maxwait=0 "
+                "period=200ms reply_after=60ms,100ms,140ms`"]
+    return []
 
 
 EXPERIMENTS = [
@@ -361,11 +354,11 @@ EXPERIMENTS = [
                [("n", "metric"), ("n", "incomplete_rounds"), ("n", "tardy")], expected=("tardy", "saturation"), planned=(2, 10, 20, 30, 45),
                findings=t23_findings),
     Experiment("T2.5", "Fan-in on the star (replies)", "RQ2, RQ3",
-               "Larger W_s: more complete aggregates, fewer late replies, higher lag of the aggregate.",
-               lambda r: _is("Star")(r) and _true(r, "replies"), ["sender_maxwait_ms"],
+               "Larger aggregation window D (reply_after): more complete aggregates, fewer late replies, higher latency of the aggregate.",
+               lambda r: _is("Star")(r) and _true(r, "replies"), ["n", "reply_after_ms", "sender_maxwait_ms"],
                [("completeness", "complete"), ("late_reply_fraction", "late / reply"),
                 ("aggregate_lag_p99_us", "agg. lag p99 [µs]"), ("metric_p50_us", "latency p50 [µs]")],
-               [("sender_maxwait_ms", "completeness"), ("sender_maxwait_ms", "aggregate_lag")], expected=("tardy",),
+               [("reply_after_ms", "completeness"), ("reply_after_ms", "aggregate_lag")], expected=("tardy",),
                findings=t25_findings, next=t25_next),
 ]
 BY_ID = {e.id: e for e in EXPERIMENTS}

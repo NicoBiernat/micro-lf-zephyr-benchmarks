@@ -31,14 +31,14 @@ VS_N = [
     ("tardy", [("tardy_fraction", "", "-")], "tardy inputs per measurement"),
     ("incomplete_rounds", [("incomplete_round_fraction", "", "-")], "incomplete rounds (not within the period)"),
 ]
-VS_N_FIXED = ["channel", "after_ms", "maxwait_ms", "sender_maxwait_ms", "period_ms", "to_all", "replies"]
+VS_N_FIXED = ["channel", "after_ms", "maxwait_ms", "sender_maxwait_ms", "reply_after_ms", "period_ms", "to_all", "replies"]
 
 # Saturation: lines vs. the period at a fixed n (T2.2)
 VS_PERIOD = [
     ("lag", _quantiles("lag"), "lag [µs]"),
     ("lag_trend", [("lag_trend_us_per_s", "", "-")], "lag trend [µs/s]"),
 ]
-VS_PERIOD_FIXED = ["channel", "n", "after_ms", "maxwait_ms", "sender_maxwait_ms", "to_all", "replies"]
+VS_PERIOD_FIXED = ["channel", "n", "after_ms", "maxwait_ms", "sender_maxwait_ms", "reply_after_ms", "to_all", "replies"]
 
 # Fan-in (Star with replies, T2.5): lines vs. the sender's maxwait W_s
 VS_SENDER_MAXWAIT = [
@@ -47,7 +47,9 @@ VS_SENDER_MAXWAIT = [
     ("aggregate_lag", _quantiles("aggregate_lag"), "lag of the aggregate [µs]"),
     ("metric", _quantiles("metric"), "{metric} [µs]"),  # the chunks leave W_s later: ≈ A - W_s
 ]
-VS_SENDER_MAXWAIT_FIXED = ["channel", "n", "after_ms", "maxwait_ms", "period_ms", "replies"]
+VS_SENDER_MAXWAIT_FIXED = ["channel", "n", "after_ms", "maxwait_ms", "reply_after_ms", "period_ms", "replies"]
+# Fan-in with the aggregation window D = reply_after (T2.5 since 2026-12-02): the same lines vs. D
+VS_REPLY_AFTER_FIXED = ["channel", "n", "after_ms", "maxwait_ms", "sender_maxwait_ms", "period_ms", "replies"]
 
 # CAL grid: heatmaps of after x maxwait at a fixed channel, n and period (T1.4):
 # (file name, column, color bar label, number format)
@@ -67,10 +69,12 @@ VS_AFTER_FIXED = ["channel", "n", "maxwait_ms", "sender_maxwait_ms", "period_ms"
 
 # x -> (figures, fixed parameters), for the experiment report
 SWEEPS = {"n": (VS_N, VS_N_FIXED), "period_ms": (VS_PERIOD, VS_PERIOD_FIXED),
-          "sender_maxwait_ms": (VS_SENDER_MAXWAIT, VS_SENDER_MAXWAIT_FIXED), "after_ms": (VS_AFTER, VS_AFTER_FIXED)}
+          "sender_maxwait_ms": (VS_SENDER_MAXWAIT, VS_SENDER_MAXWAIT_FIXED), "after_ms": (VS_AFTER, VS_AFTER_FIXED),
+          "reply_after_ms": (VS_SENDER_MAXWAIT, VS_REPLY_AFTER_FIXED)}
 
 X_LABELS = {"n": "number of federates n (without the special federate)", "period_ms": "period [ms]",
-            "sender_maxwait_ms": "maxwait of the sender W_s [ms]", "after_ms": "logical delay after A [ms]"}
+            "sender_maxwait_ms": "maxwait of the sender W_s [ms]", "after_ms": "logical delay after A [ms]",
+            "reply_after_ms": "logical delay of the replies D [ms]"}
 
 
 def plot_sweeps(summary, out):
