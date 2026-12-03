@@ -358,6 +358,11 @@ def main():
     for b in args.builds:
         if not (b / "build.json").exists():
             ap.error(f"{b} has no build.json")
+        info = json.loads((b / "build.json").read_text())
+        if any(f.get("memory", {}).get("fits") is False for f in info["federates"]):
+            ap.error(f"{b} does not fit into memory (see memory in its build.json)")
+        if missing := [i for i in zephyr_ids(info) if not (b / f"{i}.bin").exists()]:
+            ap.error(f"{b} has no binaries for ids {fmt_ids(missing)}")
 
     Path(args.logs).mkdir(parents=True, exist_ok=True)
     batch_log = Path(args.logs) / f"batch-{datetime.now():%Y%m%dT%H%M%S}.log"

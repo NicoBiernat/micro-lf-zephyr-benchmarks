@@ -164,11 +164,22 @@ Build options that are not literals in the source:
   no network or UART log, `printf` compiled out.
 - `clock_sync_period=2s` sets the clock-sync period of every federate.
 - `coap_send_queue=1` sets the CoAP send queue (default 4).
+- `coap_stats=true` compiles in the per-channel CoAP diagnostics (≈ 130 B RAM per channel, default off; on in the
+  builds before 2026-12-04). They are only printed to the log (`logging=INFO`); the CoAP totals of the uploaded
+  runtime record do not depend on them.
 - `clock_sync_star=false` (LatencyChain) removes the clock-sync star: the plain chain. Generally, a line marked
   `// switch: <key>` is commented out with `<key>=false`.
 
-All three are recorded in `build.json`, together with the versions of the template, reactor-uc and the patched
+All of them are recorded in `build.json`, together with the versions of the template, reactor-uc and the patched
 Zephyr tree.
+
+`build.json` also records the memory of every federate (`federates[].memory`: FLASH and RAM used as the linker counts
+them, the region sizes, the build time) and `ram_symbols.tsv` the RAM symbols of the federate with the most RAM. A
+configuration that does not fit into RAM is not an error: its first federate that overflows is recorded with
+`fits: false` and the bytes of the overflow, the configuration gets no binaries (`run_benchmarks.py` refuses it), and
+the script continues with the next one. `analysis/analyze.py --builds builds/...` turns this into the static
+measurements (T1.5): RAM vs. peers with a linear fit (RAM per peer, the largest number of peers that fits), the RAM
+by purpose, and the build time.
 
 `-e EXPERIMENT` tags the builds with an experiment of the run plan (stored in `build.json`, name prefix), e.g.
 `./build_benchmark.sh -e T1.3 Star n_receivers=1,15,118 after=0` builds `builds/T1.3-Star-n_receivers=1-after=0`, ...

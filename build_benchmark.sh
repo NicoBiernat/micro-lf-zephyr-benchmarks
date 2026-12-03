@@ -5,7 +5,11 @@
 #   prj.conf, channel.conf, zephyr.config
 #                  Kconfig of the Zephyr firmware: the project file, the channel overlay and the merged .config
 #   build.json     program, parameters, configured literals, versions, build id and the federates (id, IP,
-#                  instance, bank index, grandmaster), read by the metrics-collector (-build) and the analysis
+#                  instance, bank index, grandmaster, memory: FLASH/RAM used and the build time), read by the
+#                  metrics-collector (-build) and the analysis
+#   ram_symbols.tsv  RAM symbols of the federate with the most RAM (static memory analysis, T1.5)
+# A configuration that does not fit into a memory region is recorded in build.json (memory.fits = false, the bytes of
+# the overflow) without binaries, and the script continues with the next configuration.
 #
 # A configuration sets parameters of the federated reactor and literals marked with `// config: <key>` (see
 # scripts/benchmark_config.py). Several values per key build every combination:
@@ -77,6 +81,7 @@ for DIR in $CONFIG_DIRS; do
     # directory's CMake cache would otherwise keep the value of the previous configuration.
     LOG_LEVEL=LF_LOG_LEVEL_$(jq -r .config.logging $DIR/build.json)
     COAP_SEND_QUEUE_SIZE=$(jq -r .config.coap_send_queue $DIR/build.json)
+    COAP_STATS=$([[ $(jq -r .config.coap_stats $DIR/build.json) = "true" ]] && echo ON || echo OFF)
     # logging=OFF: no log output on the boards at all (printf compiled out, no network log, no UART backend)
     BENCHMARK_QUIET=$([[ $LOG_LEVEL = LF_LOG_LEVEL_OFF ]] && echo ON || echo OFF)
 
@@ -130,7 +135,8 @@ for DIR in $CONFIG_DIRS; do
             time cmake -B $BUILD_DIR -G Ninja -DLF_MAIN=${LF_MAIN} -DFEDERATE=${FIRST} \
                 -DLF_SHARED_FEDERATE_BUILD=ON -DNO_LFC=true -DLF_SRC_GEN_DIR=$PWD/$SRC_GEN \
                 -DBENCHMARK_BUILD_ID=${BUILD_ID} -DEXTRA_CONF_FILE=$KCONFIG \
-                -DLOG_LEVEL=${LOG_LEVEL} -DCOAP_SEND_QUEUE_SIZE=${COAP_SEND_QUEUE_SIZE} -DBENCHMARK_QUIET=${BENCHMARK_QUIET}
+                -DLOG_LEVEL=${LOG_LEVEL} -DCOAP_SEND_QUEUE_SIZE=${COAP_SEND_QUEUE_SIZE} -DCOAP_STATS=${COAP_STATS} \
+                -DBENCHMARK_QUIET=${BENCHMARK_QUIET}
             CONFIGURED="true"
             # Kconfig of this configuration next to the configured source: prj.conf, the channel overlay and the
             # merged result that the firmware was built with (the shared build directory is overwritten by the
@@ -139,10 +145,26 @@ for DIR in $CONFIG_DIRS; do
             cp $KCONFIG $DIR/channel.conf
             cp $BUILD_DIR/zephyr/.config $DIR/zephyr.config
         fi
-        time cmake --build $BUILD_DIR -j $(nproc)
         ID=$(jq -r .default_interface.ip_address $SRC_GEN/${fed}/federate.json | awk -F. '{print $NF}')
-        cp $BUILD_DIR/zephyr/zephyr.bin $DIR/${ID}.bin
-        echo "Built ${fed} -> $DIR/${ID}.bin, size: $(du -Ab $DIR/${ID}.bin | awk '{print $1}') bytes"
+        # The linker output is kept to read the memory usage (or the overflow) of the federate.
+        BUILD_LOG=$BUILD_DIR/federate_build.log
+        START=$(date +%s.%N)
+        if ( set -o pipefail; cmake --build $BUILD_DIR -j $(nproc) 2>&1 | tee $BUILD_LOG ); then
+            BUILD_S=$(awk "BEGIN { print $(date +%s.%N) - $START }")
+            python3 scripts/benchmark_config.py memory $DIR $ID $BUILD_S $BUILD_DIR $BUILD_LOG
+            cp $BUILD_DIR/zephyr/zephyr.bin $DIR/${ID}.bin
+            echo "Built ${fed} -> $DIR/${ID}.bin, size: $(du -Ab $DIR/${ID}.bin | awk '{print $1}') bytes"
+        elif grep -q "overflowed by" $BUILD_LOG; then
+            # Does not fit: record the overflow (static memory analysis) and continue with the next configuration.
+            # The other federates are not built; no binaries, so the configuration cannot be run by mistake.
+            BUILD_S=$(awk "BEGIN { print $(date +%s.%N) - $START }")
+            python3 scripts/benchmark_config.py memory $DIR $ID $BUILD_S $BUILD_DIR $BUILD_LOG
+            rm -f $DIR/*.bin
+            echo "${fed} does not fit into memory: $DIR is recorded in build.json without binaries"
+            break
+        else
+            exit 1
+        fi
     done
 done
 

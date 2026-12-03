@@ -25,12 +25,15 @@ Output (default: analysis/figures; for the thesis use -o ../thesis/figures/resul
     sweeps/*.svg         figures across runs: vs. n, CAL grid (after x maxwait), vs. period, fan-in vs. the
                          sender's maxwait (Star with replies)
     sweeps/*.csv         their points: one row per line and x value (mean over repeated runs, number of runs)
+    static.csv           with --builds: memory and build time per build directory (T1.5, section in report.md;
+                         figures and fits in experiments/T1.5_*)
 Times in the CSV files are in the unit of the column suffix (_us, _ms; t: s since the federation start, logical: ns).
 
 Setup (once, in lf-zephyr-uc-template):
     python3 -m venv analysis/.venv && analysis/.venv/bin/pip install -r analysis/requirements.txt
 Usage:
     analysis/.venv/bin/python analysis/analyze.py results [-o OUT] [--warmup 10]
+    analysis/.venv/bin/python analysis/analyze.py --builds builds/T1.5 [-o OUT]   (static measurements only)
 """
 
 import argparse
@@ -47,11 +50,15 @@ from lfbench.plots.style import FigureWriter
 from lfbench.plots.sweeps import plot_sweeps
 from lfbench.results import find_runs, load_run
 from lfbench.shutdown import missing_shutdown, shutdown_table
+from lfbench.static import write_static
 
 
 def parse_args():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("paths", nargs="+", help="result directories (searched recursively for runs)")
+    ap.add_argument("paths", nargs="*", help="result directories (searched recursively for runs)")
+    ap.add_argument("--builds", nargs="+", default=[], metavar="DIR",
+                    help="build directories of build_benchmark.sh (searched recursively for build.json): static "
+                         "memory and build time (T1.5), appended to report.md")
     ap.add_argument("-o", "--out", type=Path, default=Path(__file__).resolve().parent / "figures",
                     help="output directory (default: analysis/figures)")
     ap.add_argument("--warmup", type=float, default=10.0,
@@ -62,7 +69,22 @@ def parse_args():
     ap.add_argument("--set", action="append", default=[], metavar="KEY=VALUE",
                     help="override run metadata for all runs, e.g. --set benchmark=Star --set after_ms=10")
     ap.add_argument("--format", default="svg", help="figure format (default svg)")
-    return ap.parse_args()
+    args = ap.parse_args()
+    if not args.paths and not args.builds:
+        ap.error("give result directories, --builds, or both")
+    return args
+
+
+def append_static(args):
+    """T1.5 section of report.md (a report of its own if there are no runs)."""
+    if not args.builds:
+        return
+    args.out.mkdir(parents=True, exist_ok=True)
+    section = write_static(args.builds, args.out, FigureWriter(args.out / "experiments", args.format))
+    path = args.out / "report.md"
+    text = path.read_text() if args.paths and path.exists() else "# Experiment report\n\n"
+    path.write_text(text.rstrip("\n") + "\n\n" + "\n".join(section) + "\n")
+    print(f"  {path} (T1.5)")
 
 
 def main():
@@ -70,6 +92,9 @@ def main():
     overrides = {k.strip(): parse_value(v.strip()) for k, _, v in (kv.partition("=") for kv in args.set)}
     threshold_ns = args.threshold_us * 1e3
 
+    if not args.paths:
+        append_static(args)
+        return
     paths = find_runs(args.paths)
     if not paths:
         raise SystemExit("no result files found")
@@ -107,6 +132,7 @@ def main():
     print(f"  {args.out / 'checks.md'}")
     plot_sweeps(summary, FigureWriter(args.out / "sweeps", args.format))
     write_report(summary, checks, args.out, FigureWriter(args.out / "experiments", args.format))
+    append_static(args)
 
 
 if __name__ == "__main__":

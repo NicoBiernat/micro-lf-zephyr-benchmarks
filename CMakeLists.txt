@@ -135,7 +135,14 @@ if (TARGET reactor-uc)
     set(COAP_SEND_QUEUE_SIZE 4)
   endif()
   target_compile_definitions(reactor-uc PUBLIC COAP_UDP_IP_CHANNEL_SEND_QUEUE_SIZE=${COAP_SEND_QUEUE_SIZE})
-  # Diagnostics while investigating the ~450 ms stalls of the CoAP channel: every channel prints its ACK times,
-  # send waits, duplicates and handler times when it is freed. Remove for the benchmark runs.
-  target_compile_definitions(reactor-uc PUBLIC COAP_UDP_IP_CHANNEL_STATS=1)
+  # Diagnostics of the CoAP channel (≈ 136 B per channel): every channel prints its ACK times, send waits, duplicates
+  # and handler times to the log when it is freed. Only log output: the CoAP totals of the uploaded runtime record do
+  # not depend on it. build_benchmark.sh passes the coap_stats of the configuration (default off; on in the builds
+  # before 2026-12-04, i.e. T1.1-T1.3, T1.6, T1.8).
+  if (NOT DEFINED COAP_STATS)
+    set(COAP_STATS OFF)
+  endif()
+  if (COAP_STATS)
+    target_compile_definitions(reactor-uc PUBLIC COAP_UDP_IP_CHANNEL_STATS=1)
+  endif()
 endif()
