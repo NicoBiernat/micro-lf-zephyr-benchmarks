@@ -30,6 +30,16 @@ def _true(row, key):
     return isinstance(v, (bool, np.bool_)) and bool(v)
 
 
+def _false(row, key):
+    v = row.get(key)
+    return isinstance(v, (bool, np.bool_)) and not bool(v)
+
+
+def _plain_chain(row):
+    """LatencyChain without the clock-sync star (`clock_sync_star=false`): the clock sync follows the chain."""
+    return _is("LatencyChain")(row) and _false(row, "clock_sync_star")
+
+
 def _is(bench, channel="coap"):
     return lambda r: r.get("benchmark") == bench and r.get("channel") == channel
 
@@ -314,12 +324,20 @@ def t25_next(d, all_runs):
 EXPERIMENTS = [
     Experiment("T1.1", "LatencyChain, CoAP: latency vs. hops", "RQ2",
                "The latency grows linearly with the hops (constant cost per hop); no tardy messages.",
-               _is("LatencyChain"), ["n", "clock_sync_period_ms"],
+               lambda r: _is("LatencyChain")(r) and not _plain_chain(r), ["n", "clock_sync_period_ms"],
                [*METRIC, ("per_hop_us", "e2e/(n+1) [µs]"), ("per_hop_fit_us", "fit [µs/hop]"), *LAG,
                 ("tardy_total", "tardy")],
                # n = forwarders (n_fwds + 1); 111 and 115 with clock_sync_period = 2 s
                [("n", "metric"), ("n", "per_hop"), ("n", "clock_error")], planned=(7, 15, 31, 63, 95, 111, 115),
                findings=t11_findings),
+    Experiment("T1.1-plain", "LatencyChain without the clock-sync star: clock sync along the chain", "RQ1, RQ2",
+               "The clock sync along the chain is string-unstable: the deep forwarders converge late or never and "
+               "their clock error adds to the measured latency (comparison with the star at the same n).",
+               _plain_chain, ["n", "clock_sync_star"],
+               [*METRIC, ("per_hop_fit_us", "fit [µs/hop]"), ("clock_error_p99_us", "clock err p99 [µs]"),
+                ("convergence_max_s", "converged [s]")],
+               [("n", "metric"), ("n", "clock_error")], expected=("clock_sync",), planned=(7, 15, 31),
+               compare=("T1.1",)),
     Experiment("T1.2", "FullyConnected, CoAP, single destination: round trip vs. peers", "RQ1, RQ2",
                "The round trip grows with n (more peers per federate); tardy inputs are reordering (expected).",
                lambda r: _is("FullyConnected")(r) and not _true(r, "to_all") and _num(r, "after_ms", 0) == 0,

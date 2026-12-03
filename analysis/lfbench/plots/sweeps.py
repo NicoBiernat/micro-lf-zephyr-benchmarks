@@ -31,7 +31,10 @@ VS_N = [
     ("tardy", [("tardy_fraction", "", "-")], "tardy inputs per measurement"),
     ("incomplete_rounds", [("incomplete_round_fraction", "", "-")], "incomplete rounds (not within the period)"),
 ]
-VS_N_FIXED = ["channel", "native_federates", "after_ms", "maxwait_ms", "sender_maxwait_ms", "reply_after_ms", "to_all", "replies"]  # not the period: it grows with n in T1.3 and T2.3
+# Not the period: it grows with n in T1.3 and T2.3. The clock-sync configuration separates the lines (LatencyChain with
+# and without the clock-sync star, 1-s and 2-s clock-sync period).
+VS_N_FIXED = ["channel", "native_federates", "clock_sync_star", "clock_sync_period_ms", "after_ms", "maxwait_ms",
+              "sender_maxwait_ms", "reply_after_ms", "to_all", "replies"]
 
 # Saturation: lines vs. the period at a fixed n (T2.2)
 VS_PERIOD = [
@@ -106,6 +109,8 @@ def plot_sweeps(summary, out):
 
 
 def _fmt(v):
+    if isinstance(v, (bool, np.bool_)):
+        return "yes" if v else "no"
     return "∞" if v == math.inf else f"{v:g}" if isinstance(v, (int, float)) else str(v)
 
 
