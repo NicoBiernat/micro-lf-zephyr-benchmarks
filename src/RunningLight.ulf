@@ -1,7 +1,5 @@
 preamble {=
     #include "benchmark.h"
-    #include "lamps.h"
-    #include "lighthouse_windows.h"
 
     // The message passed along the chain: the color of the light and, as in LatencyChain, the physical time at
     // which the source sent it (for the latency measurement).
@@ -12,55 +10,64 @@ preamble {=
 =}
 
 /**
- * RunningLight: LatencyChain (open loop), but every federate shows the message as a light running over its lamps
+ * RunningLight: LatencyChain (open loop), but every forwarder shows the message as a light running over its lamps
  * before it forwards it.
  *
  * Every period, the source starts a light with a random color and sends it along the chain
  *     srcdst -> fwds[0] -> ... -> fwds[n_fwds - 1] -> last -> srcdst
  * so several lights run through the chain at once.
- * - Every federate shows the light on its lamps, one after the other, each for `delay`, then passes it on. All lamp
+ * - Every forwarder shows the light on its lamps, one after the other, each for `delay`, then passes it on. All lamp
  *   steps are `delay` apart in logical time, also between federates: the last lamp of one federate goes off at the
  *   same logical time as the first lamp of the next one goes on.
  * - Every forwarder records the one-way latency from the source (this relies on the clock sync).
  * - The source records the round-trip time on its own clock (no clock sync needed).
+ * - The source has no lamps: it only starts the lights, receives them back and is the clock-sync grandmaster. So it
+ *   can run on the server (native_federates=srcdst channel=tcp), and every room belongs to the chain.
  *
  * The chain itself uses logical connections with `after 0`. The last link back to the source is a physical
  * connection, as in LatencyChain: the source's timer runs ahead of the returning lights, so a logical link would
  * make the replies late.
  *
+ * Clock sync: srcdst has a dummy star connection to every forwarder (as in LatencyChain), so every forwarder is one
+ * hop from the grandmaster. Without it, the clock-sync tree follows the chain, and the error grows with the hops
+ * (visible as lights that jump between rooms). clock_sync_star=false removes it.
+ *
  * The period is `spacing` lamps: period = spacing * delay. spacing must be larger than the number of lamps of any
  * federate (at most 6), so that a federate never shows two lights at once. The Lighthouse facade has 28 windows per
  * floor, numbered row by row, so lights `spacing` lamps apart are spacing mod 28 columns apart on neighboring
- * floors: 27 (or 29) forms a diagonal line, 28 a vertical one. This needs the chain to follow the window order,
- * so the source has id 14 and `last` id 13 (the other way around than in LatencyChain): the chain runs through the
- * windows of 14, 15, ... and ends with the windows of 13, directly before the source's, so the light wraps around.
+ * floors: 27 (or 29) forms a diagonal line, 28 a vertical one. This needs the chain to follow the window order:
+ * the forwarders have the ids first_fwd_id, first_fwd_id + 1, ... and `last` has last_id (= first_fwd_id + n_fwds
+ * for an unbroken chain), e.g. srcdst on the server and first_fwd_id=13 n_fwds=118 last_id=131 (all 336 lamps).
+ *
+ * The run ends at the timeout (`timeout`, below the board watchdog of 900 s minus the startup) or, with
+ * stop_when_done = true, when the source has N_MEASUREMENTS round trips (1000 * period).
  */
-@timeout(60s) // a demo run; the source also stops the run when new_measurement returns false
-@platform("zephyr")
+@timeout(60s) // config: timeout
 @logging("WARN")
 federated reactor(
     n_fwds: int = 1,
     delay: time = 100ms,
     warmup: time = 0s,
-    period: time = 2700ms // period = 27 * delay (diagonal)
+    period: time = 2700ms, // period = 27 * delay (diagonal)
+    stop_when_done: bool = true, // false: run until the timeout (demo)
+    first_fwd_id: int = 14, // controller id (last byte of the address) of fwds[0]
+    last_id: int = 15 // controller id of last
 ) {
     @maxwait(0) // do not wait for an input to advance logical time
     @clock_sync(grandmaster=true)
-    // @interface_tcp(name="if1", address="192.168.1.14")
-    @interface_coap(name="coap0", address="192.168.1.14") // .14 and .13 swapped compared to LatencyChain, see above
-    srcdst = new SourceAndDestination(delay = delay, warmup = warmup, period = period)
+    @interface_coap(name="coap0", address="192.168.1.13")
+    srcdst = new SourceAndDestination(warmup = warmup, period = period, stop_when_done = stop_when_done)
 
     // A bank cannot be split, so the last forwarder is a separate instance for the physical link.
     // Unlike in LatencyChain, the forwarders have own events (the lamp steps), so they must not wait for an input:
     // with the default maxwait (forever), every lamp step would wait for the next light. This is safe, because a
     // forwarder has no own events left when the next light arrives (see spacing above).
     @maxwait(0)
-    @interface_coap(name="coap0", address="192.168.1.13")
+    @interface_coap(name="coap0", address="192.168.1.15") // address: last_id
     last = new Forwarder(delay = delay)
 
     @maxwait(0)
-    // @interface_tcp(name="if1", address="192.168.1.15")
-    @interface_coap(name="coap0", address="192.168.1.15")
+    @interface_coap(name="coap0", address="192.168.1.14") // address: first_fwd_id
     fwds = new[n_fwds] Forwarder(delay = delay)
 
     // daisy-chain setup:
@@ -71,11 +78,18 @@ federated reactor(
     srcdst.out, fwds.out -> fwds.in, last.in after 0 // after 0 prevents stp violations
     @buffer(8)
     last.out ~> srcdst.in // physical: tagged at arrival, never late
+
+    // star from srcdst to all forwarders (for startup, clock sync and shutdown only, no messages are sent).
+    (srcdst.sync_out)+ -> fwds.sync, last.sync // switch: clock_sync_star
 }
 
 // Shows a light on the lamps of this federate: one lamp after the other, each for `delay`, then passes the light on.
 // Only one light can be on the lamps of a federate at a time, which the period of the source guarantees.
 reactor Lamps(delay: time = 100ms) {
+    preamble {=
+        #include "lamps.h"
+        #include "lighthouse_windows.h"
+    =}
     input in: light_t
     output out: light_t
     logical action next: light_t
@@ -114,6 +128,7 @@ reactor Lamps(delay: time = 100ms) {
 
 reactor Forwarder(bank_index: int = 0, delay: time = 100ms) {
     input in: light_t
+    input sync: void // dummy star from srcdst (clock sync), never set
     output out: light_t
 
     lamps = new Lamps(delay = delay)
@@ -138,8 +153,9 @@ reactor Forwarder(bank_index: int = 0, delay: time = 100ms) {
 }
 
 // Source and Destination in one reactor/federate such that it can correctly measure the latency
-// (otherwise the physical clocks of source and destination might differ)
-reactor SourceAndDestination(delay: time = 100ms, warmup: time = 0s, period: time = 2700ms) {
+// (otherwise the physical clocks of source and destination might differ). It has no lamps, so it can run on the
+// server: the light starts on the lamps of fwds[0].
+reactor SourceAndDestination(warmup: time = 0s, period: time = 2700ms, stop_when_done: bool = true) {
     preamble {=
         // A random fully saturated color (random hue), so that every light is clearly visible.
         static light_t random_light(void) {
@@ -158,27 +174,24 @@ reactor SourceAndDestination(delay: time = 100ms, warmup: time = 0s, period: tim
     timer send(warmup, period)
 
     output out: light_t
+    output sync_out: void // dummy star to all forwarders, never set
     input in: light_t
-
-    lamps = new Lamps(delay = delay)
-    lamps.out -> out
 
     reaction(startup) {=
         record_startup(env); // federation startup time, see lf_main.c
-        printf("RunningLight: startup, delay %lld ms, period %lld ms\n", (long long)(self->delay / 1000000LL),
-               (long long)(self->period / 1000000LL));
+        printf("RunningLight: startup, period %lld ms\n", (long long)(self->period / 1000000LL));
     =}
 
-    reaction(send) -> lamps.in {=
+    reaction(send) -> out {=
         light_t light = random_light();
         light.sent = env->get_physical_time(env);
-        lf_set(lamps.in, light);
+        lf_set(out, light);
     =}
 
     reaction(in) {=
         instant_t phy = env->get_physical_time(env);
         instant_t logic = env->get_logical_time(env);
-        if (!new_measurement(logic, phy, in->value.sent)) { // latency = round-trip time
+        if (!new_measurement(logic, phy, in->value.sent) && self->stop_when_done) { // latency = round-trip time
             printf("RunningLight done!\n");
             record_shutdown_request(env); // see lf_main.c
             env->request_shutdown(env, 0);

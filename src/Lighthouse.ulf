@@ -1,0 +1,174 @@
+/**
+ * Lighthouse demo: a fork of Star for animations on the Lighthouse facade (not a benchmark).
+ *
+ * As in Star, a sender (the clock-sync grandmaster, usually on the server) sends every period one chunk of a frame
+ * to each of n receivers, and the connection delays every chunk by A (`after`), so all rooms show the frame at the
+ * same logical time k * period + A. Unlike Star, the receivers have no display timer: a receiver shows a chunk in
+ * the reaction to it, which runs at the chunk's tag (the scheduler waits until the physical time reaches the tag).
+ * - On time (the chunk arrives before its tag): the room shows it exactly at its tag, like all the others.
+ * - Late (it arrives after its tag): the receiver has no own event that could have advanced its logical time past
+ *   the tag, so the chunk is not tardy in the LF sense. It is processed at its tag as soon as it arrives, so the room
+ *   shows it with the lag (physical - logical time) only, instead of one frame late as with the timer of Star.
+ *   A late room is therefore only a small tear in the animation; with the late indicator, it is marked clearly.
+ *
+ * Late indicator (late_indicator = true): a receiver whose chunk is shown with a lag above late_threshold shows the
+ * complementary color of every window (white for dark or gray windows, see lh_complement) for late_hold.
+ *
+ * Animations (parameter `animation`, see lighthouse_animations.h): 1 rainbow wave, 2 scrolling text, 3 one color
+ * every second, 4 the bar of Star; 0 cycles through all of them, each for cycle_time with a cross-fade. Every
+ * frame is a function of the elapsed logical time of the sender only, so the speed of an animation does not depend
+ * on the period.
+ *
+ * Every receiver records the one-way latency of the first N_MEASUREMENTS chunks (as in Star); the run ends at the
+ * timeout (`timeout`, below the board watchdog of 900 s minus the startup).
+ *
+ * Usual configuration: the sender on the server and the receivers on all controllers with lamps:
+ *   native_federates=sender channel=tcp first_receiver_id=13 n_receivers=119 period=33ms after=30ms
+ */
+preamble {=
+    #include <stddef.h>
+    #include "benchmark.h"
+    #include "lighthouse_windows.h"
+    #include "lighthouse_animations.h"
+
+    // One chunk of a frame for one receiver: 6 RGB lamps per controller, as in Star.
+    typedef struct {
+        instant_t sent; // physical time when the sender sent the frame
+        uint8_t rgb[6][3];
+    } chunk_t;
+
+    // Chunks are copied byte by byte (serialize_payload_default), so a sender and receivers on different
+    // platforms (e.g. x86-64 and Cortex-M0+) must agree on the layout.
+    _Static_assert(sizeof(chunk_t) == 32, "chunk_t layout differs between platforms");
+    _Static_assert(offsetof(chunk_t, rgb) == 8, "chunk_t layout differs between platforms");
+=}
+
+@logging("WARN")
+@timeout(300s) // config: timeout
+federated reactor(
+    n_receivers: int = 1,
+    warmup: time = 5s,
+    period: time = 33ms,
+    animation: int = 0, // LH_ANIM_...: 0 cycle, 1 wave, 2 text, 3 colors, 4 bar
+    cycle_time: time = 20s,
+    late_indicator: bool = true,
+    late_threshold: time = 10ms,
+    late_hold: time = 200ms,
+    first_receiver_id: int = 14
+) {
+    // first_receiver_id: controller id (last byte of the address) of receiver 0, see the receivers' interface
+    @clock_sync(grandmaster=true)
+    @maxwait(0)
+    @interface_coap(name="coap0", address="192.168.1.13")
+    sender = new Sender(
+        n_receivers = n_receivers,
+        warmup = warmup,
+        period = period,
+        animation = animation,
+        cycle_time = cycle_time,
+        first_receiver_id = first_receiver_id
+    )
+
+    @maxwait(0)
+    @interface_coap(name="coap0", address="192.168.1.14") // address: first_receiver_id
+    receivers = new[n_receivers] Receiver(
+        late_indicator = late_indicator,
+        late_threshold = late_threshold,
+        late_hold = late_hold
+    )
+
+    sender.out -> receivers.in after 30ms // config: after
+}
+
+reactor Sender(
+    n_receivers: int = 1,
+    warmup: time = 5s,
+    period: time = 33ms,
+    animation: int = 0,
+    cycle_time: time = 20s,
+    first_receiver_id: int = 14
+) {
+    output[n_receivers] out: chunk_t
+
+    timer frame(warmup, period)
+
+    reaction(startup) {=
+        record_startup(env); // federation startup time, see lf_main.c
+        printf("Lighthouse: sender startup (%d receivers, animation %d)\n", self->n_receivers, self->animation);
+    =}
+
+    reaction(frame) -> out {=
+        instant_t sent = env->get_physical_time(env);
+        int64_t t = env->get_elapsed_logical_time(env) - self->warmup; // animation time: 0 at the first frame
+        for (int i = 0; i < self->n_receivers; i++) {
+            chunk_t chunk = {.sent = sent};
+            int id = self->first_receiver_id + i; // controller id of receiver i
+            for (int j = 0; j < lh_num_lamps(id); j++) {
+                int idx = lh_start_idx(id) + j;
+                lh_rgb_t c = lh_frame(self->animation, self->cycle_time, t, idx / LH_COLS, idx % LH_COLS);
+                chunk.rgb[j][0] = c.r;
+                chunk.rgb[j][1] = c.g;
+                chunk.rgb[j][2] = c.b;
+            }
+            lf_set(out[i], chunk);
+        }
+    =}
+
+    reaction(shutdown) {=
+        record_shutdown(env); // federation shutdown time, see lf_main.c
+        printf("Lighthouse: sender shutdown\n");
+    =}
+}
+
+reactor Receiver(
+    bank_index: int = 0,
+    late_indicator: bool = true,
+    late_threshold: time = 10ms,
+    late_hold: time = 200ms
+) {
+    preamble {=
+        #include "lamps.h" // lamp driver (Zephyr), only the receivers drive lamps
+    =}
+
+    input in: chunk_t
+
+    state late_until: instant_t = 0 // logical time until which the late indicator is shown
+    state late: int = 0 // number of chunks shown with a lag above late_threshold
+
+    reaction(startup) {=
+        record_startup(env); // federation startup time, see lf_main.c
+        if (lamps_init(lh_num_lamps(node_id())) < 0) {
+            printf("Receiver #%d: lamp SPI not ready\n", self->bank_index);
+        }
+        lamps_set_all(0, 0, 0);
+    =}
+
+    // Shows the chunk at its tag (or as soon as it arrives, if it is late).
+    reaction(in) {=
+        instant_t logical = env->get_logical_time(env);
+        instant_t physical = env->get_physical_time(env);
+
+        // Without own events, a chunk is only tardy in special cases (e.g. after the shutdown started).
+        tag_t tag = env->scheduler->current_tag(env->scheduler);
+        tag_t intended = in->super.intended_tag;
+        if (lf_tag_compare(intended, tag) != 0) new_tardy(logical, intended.time);
+        new_measurement(logical, physical, in->value.sent); // one-way latency (the first N_MEASUREMENTS chunks)
+
+        if (physical - logical > self->late_threshold) {
+            self->late++;
+            if (self->late_indicator) self->late_until = logical + self->late_hold;
+        }
+        bool mark = logical < self->late_until;
+        for (int j = 0; j < lamps_count(); j++) {
+            lh_rgb_t c = {in->value.rgb[j][0], in->value.rgb[j][1], in->value.rgb[j][2]};
+            if (mark) c = lh_complement(c);
+            lamp_set_color(j, c.r, c.g, c.b);
+        }
+    =}
+
+    reaction(shutdown) {=
+        record_shutdown(env); // federation shutdown time, see lf_main.c
+        lamps_set_all(0, 0, 0);
+        printf("Receiver #%d shutdown (%d late chunks)\n", self->bank_index, self->late);
+    =}
+}

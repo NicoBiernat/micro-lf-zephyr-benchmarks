@@ -24,8 +24,12 @@
  * the federates neighbors for the startup and clock-sync protocols; it never carries a message.
  * The conductor does not play itself (no beats, no lamps, no measurements): like a real conductor it
  * only keeps the time, so the clock-sync load of the grandmaster does not show up as late beats of
- * one player. Its room stays dark in the demo; put it on a controller without lamps (or on the
- * server) to use every room.
+ * one player. Its room stays dark in the demo; put it on the server to use every room:
+ * native_federates=conductor channel=tcp first_beat_id=13 n_federates=119 (beats[i] has the controller id
+ * first_beat_id + i).
+ *
+ * The run ends when the first beat federate has N_MEASUREMENTS beats (stop_when_done = true) or at the timeout
+ * (`timeout`, below the board watchdog of 900 s minus the startup).
  */
 
 preamble {=
@@ -34,9 +38,9 @@ preamble {=
 =}
 
 @logging("WARN")
-// Safety net only: the run stops when the first beat federate has N_MEASUREMENTS beats (1000 x period: 100 s for the
-// benchmark, 500 s for the demo), below the 900-s task watchdog minus startup.
-@timeout(600s)
+// Safety net with stop_when_done = true: the run stops when the first beat federate has N_MEASUREMENTS beats
+// (1000 x period: 100 s for the benchmark, 500 s for the demo), below the 900-s task watchdog minus startup.
+@timeout(600s) // config: timeout
 // period: 100 ms for the benchmark (lamps = false: 1000 beats in 100 s); for the demo (lamps = true) use e.g.
 // period=500ms flash=100ms, so the beats can be seen.
 federated reactor(
@@ -46,7 +50,9 @@ federated reactor(
     flash: time = 50ms,
     beats_per_bar: int = 4,
     lamps: bool = false,
-    conductor_print: bool = false
+    conductor_print: bool = false,
+    stop_when_done: bool = true, // false: run until the timeout (demo)
+    first_beat_id: int = 17 // controller id (last byte of the address) of beats[0]
 ) {
 
     @clock_sync(grandmaster=true)
@@ -54,8 +60,11 @@ federated reactor(
     conductor = new Conductor(warmup=warmup, period=period, beats_per_bar=beats_per_bar, print=conductor_print)
 
     @maxwait(0) // never wait for the (unused) sync input, the beats are driven by the local timer only
-    @interface_coap(name="coap0", address="192.168.1.17")
-    beats = new[n_federates] Beat(warmup=warmup, period=period, flash=flash, beats_per_bar=beats_per_bar, lamps = lamps)
+    @interface_coap(name="coap0", address="192.168.1.17") // address: first_beat_id
+    beats = new[n_federates] Beat(
+        warmup=warmup, period=period, flash=flash, beats_per_bar=beats_per_bar, lamps = lamps,
+        stop_when_done = stop_when_done
+    )
 
     // star from the conductor to all beats (for startup and clock sync only, no messages are sent)
     (conductor.sync_out)+ -> beats.sync
@@ -102,6 +111,7 @@ reactor Conductor(
  * @param flash how long the outputs stay on per beat (must be smaller than period)
  * @param beats_per_bar every beats_per_bar-th beat is accented (longer flash)
  * @param lamps whether the lamps flash too (the LED and the marker pin always do)
+ * @param stop_when_done whether the federate requests the shutdown after N_MEASUREMENTS beats
  */
 reactor Beat(
     bank_index: int = 0,
@@ -109,7 +119,8 @@ reactor Beat(
     period: time = 500ms,
     flash: time = 100ms,
     beats_per_bar: int = 4,
-    lamps: bool = false
+    lamps: bool = false,
+    stop_when_done: bool = true
 ) {
     preamble{=
         #include <zephyr/kernel.h>
@@ -176,7 +187,7 @@ reactor Beat(
 
         // lag = physical - logical (stored as latency relative to the logical time of the beat)
         instant_t logical = env->get_logical_time(env);
-        if (!new_measurement(logical, physical, logical)) {
+        if (!new_measurement(logical, physical, logical) && self->stop_when_done) {
             printf("Benchmark done!\n");
             record_shutdown_request(env); // see lf_main.c
             env->request_shutdown(env, 0);
