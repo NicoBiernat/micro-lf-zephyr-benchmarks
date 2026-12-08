@@ -52,6 +52,11 @@ def _period(row, default):
 # without replies and A = 0 at another period is a saturation run (T2.2).
 T13_PERIOD_MS = {1: 100, 15: 100, 31: 200, 63: 500, 95: 1000, 115: 2000}
 T14_N, T14_PERIOD_MS = 31, 200  # the CAL grid runs at n = 31, P = 200 ms
+# The largest A of T1.4/T1.7 is the measured max plus this headroom (latency jitter between runs). p50 and p99 stay
+# as measured: they are the points of the trade-off curve where tardy inputs are expected. A CoAP retransmission
+# (ack timeout 2 s) is not covered by any sensible A; it shows up as a remaining tardy input.
+A_HEADROOM = 1.2
+T17_N = 64  # T1.7 at n = 64: below the grandmaster's saturation (n = 80/88: its clock-sync load dominates the tail)
 
 
 def _t13_period(row):
@@ -62,6 +67,10 @@ def _star_fanout(row):
     return _is("Star")(row) and not _true(row, "replies") and _num(row, "after_ms", 0) == 0
 
 
+# "shutdown" in expected: Star and FullyConnected stop when the first federate has its N_MEASUREMENTS; the stop tag is
+# flooded without lead time, so federates that already passed it stop at another tag (known runtime limitation of
+# request_shutdown, benchmark-plan.md "Shutdown: a flood with no lead time"). It happens after the measurements (the
+# cool-down excludes the last period), so these runs stay usable.
 @dataclass
 class Experiment:
     id: str
@@ -103,8 +112,8 @@ def fmt(v):
     return str(v)
 
 
-def literal_us(us, step=100):
-    """An LF time literal for a duration in µs, rounded up to step µs: e.g. 12000 -> 12ms, 12345 -> 12400us."""
+def literal_us(us, step=1000):
+    """An LF time literal for a duration in µs, rounded up to step µs: e.g. 12000 -> 12ms, 12345 -> 13ms."""
     if us is None or math.isnan(us):
         return "?"
     v = max(step, math.ceil(us / step) * step)
@@ -165,19 +174,24 @@ def t12_findings(d, _):
 
 
 def t12_next(d, _):
-    """T1.7: A ∈ {p50, p99, max} of the one-way latency (RTT/2) at n = max plus the error bound of two workers."""
-    big = _largest_n(d)
+    """T1.7: A ∈ {p50, p99, max} of the one-way latency (RTT/2) at n = T17_N (else the largest n) plus the error
+    bound of two workers."""
+    big = d[d["n"] == T17_N]
+    if big.empty:
+        big = _largest_n(d)
     if big.empty:
         return []
     eps = 2 * _q(big, "clock_error_p99_us")
     a = [_q(big, f"metric_{s}_us") / 2 + eps for s in ("p50", "p99", "max")]
     if any(math.isnan(v) for v in a):
         return ["T1.7: needs the round trip and the clock error bound of the largest T1.2 run."]
+    a[-1] *= A_HEADROOM
     period = max(20_000, 2 * a[-1])
-    return [f"T1.7 (A = RTT/2 + 2 × p99 clock error bound = {fmt(eps)} µs, at n = {fmt(big['n'].max())}; "
-            f"P ≥ 2A):",
-            f"`./build_benchmark.sh -e T1.7 FullyConnected n_workers={fmt(big['n'].max())} "
-            f"after={','.join(dict.fromkeys(literal_us(v) for v in a))} period={literal_us(period, 1000)}`"]
+    return [f"T1.7 (A = RTT/2 + 2 × p99 clock error bound = {fmt(eps)} µs, at n = {fmt(big['n'].max())}, for p50/p99/max; "
+            f"max × {A_HEADROOM} as headroom; P ≥ 2A):",
+            f"`./build_benchmark.sh -e T1.7 FullyConnected channel=coap to_all=false maxwait=0 "
+            f"n_workers={fmt(big['n'].max())} period={literal_us(period, 10_000)} "
+            f"after={','.join(dict.fromkeys(literal_us(v) for v in a))} logging=OFF`"]
 
 
 def t13_findings(d, _):
@@ -198,13 +212,13 @@ def t13_next(d, _):
     g = d[d["n"] == T14_N]
     if g.empty:
         return [f"T1.4: needs the T1.3 run at n = {T14_N}."]
-    a = [literal_us(_q(g, f"metric_{s}_us")) for s in ("p50", "p99", "max")]
+    a = [literal_us(_q(g, f"metric_{s}_us") * (A_HEADROOM if s == "max" else 1)) for s in ("p50", "p99", "max")]
     w = literal_us(_q(g, "metric_p99_us"))
     fixed = (f"Star channel=coap n_receivers={T14_N} period={T14_PERIOD_MS}ms replies=false lamps=false "
              "sender_maxwait=0")
-    return [f"T1.4 (A ∈ p50/p99/max of the latency at n = {T14_N}, W ∈ 0/p99):",
-            f"`./build_benchmark.sh -e T1.4 {fixed} after={','.join(dict.fromkeys(a))} maxwait=0,{w}`",
-            f"`./build_benchmark.sh -e T1.4 {fixed} after={a[0]} maxwait=forever`"]
+    return [f"T1.4 (A ∈ p50/p99/max × {A_HEADROOM} of the latency at n = {T14_N}, W ∈ 0/p99):",
+            f"`./build_benchmark.sh -e T1.4 {fixed} after={','.join(dict.fromkeys(a))} maxwait=0,{w} logging=OFF`",
+            f"`./build_benchmark.sh -e T1.4 {fixed} after={a[0]} maxwait=forever logging=OFF`"]
 
 
 def _smallest_on_time(d, x, where=None):
@@ -341,20 +355,21 @@ EXPERIMENTS = [
     Experiment("T1.2", "FullyConnected, CoAP, single destination: round trip vs. peers", "RQ1, RQ2",
                "The round trip grows with n (more peers per federate); tardy inputs are reordering (expected).",
                lambda r: _is("FullyConnected")(r) and not _true(r, "to_all") and _num(r, "after_ms", 0) == 0,
-               ["n"], [*METRIC, *LAG, *TARDY], [("n", "metric"), ("n", "lag")], expected=("tardy",),
+               ["n"], [*METRIC, *LAG, *TARDY], [("n", "metric"), ("n", "lag")], expected=("tardy", "shutdown"),
                planned=(2, 16, 32, 64, 80, 88), findings=t12_findings, next=t12_next),
     Experiment("T1.3", "Star, CoAP: fan-out", "RQ2, RQ3",
                "The one-way latency grows with n (sequential sends of the sender); never tardy (A = 0).",
                lambda r: _star_fanout(r) and _t13_period(r),
                ["n"], [*METRIC, ("spread_p99_us", "spread p99 [µs]"), ("clock_error_p99_us", "clock err p99 [µs]")],
-               [("n", "metric"), ("n", "spread"), ("n", "clock_error")], planned=tuple(T13_PERIOD_MS),
+               [("n", "metric"), ("n", "spread"), ("n", "clock_error")], expected=("shutdown",),
+               planned=tuple(T13_PERIOD_MS),
                findings=t13_findings, next=t13_next),
     Experiment("T1.4", "CAL trade-off on the star, CoAP", "RQ2",
                "Larger A: fewer tardy chunks, higher latency; larger W: fewer tardy chunks, higher lag; W = forever: "
                "no tardy chunks, lag = max(0, latency − A).",
                lambda r: _is("Star")(r) and not _true(r, "replies") and _num(r, "after_ms", 0) > 0,
                ["after_ms", "maxwait_ms"], [("metric_p50_us", "latency p50 [µs]"), *LAG, *TARDY],
-               [("cal", "tardy"), ("cal", "lag_p99")], expected=("tardy",), findings=t14_findings, next=t14_next),
+               [("cal", "tardy"), ("cal", "lag_p99")], expected=("tardy", "shutdown"), findings=t14_findings, next=t14_next),
     Experiment("T1.6", "Metronome, CoAP: simultaneity without messages", "RQ2",
                "The spread of the beats is within the clock-sync uncertainty.",
                _is("Metronome"), ["n"],
@@ -365,7 +380,7 @@ EXPERIMENTS = [
                "No tardy messages from A ≈ max on; round trip ≈ 2A.",
                lambda r: _is("FullyConnected")(r) and not _true(r, "to_all") and _num(r, "after_ms", 0) > 0,
                ["after_ms"], [*TARDY, ("metric_p50_us", "RTT p50 [µs]"), *LAG],
-               [("after_ms", "tardy"), ("after_ms", "lag")], expected=("tardy",), findings=t17_findings),
+               [("after_ms", "tardy"), ("after_ms", "lag")], expected=("tardy", "shutdown"), findings=t17_findings),
     Experiment("T2.1", "TCP vs. CoAP", "RQ1, RQ2",
                "TCP: fewer federates fit into RAM (a thread per peer); latency compared at the same n.",
                lambda r: r.get("channel") == "tcp", ["benchmark", "n"], [*METRIC, *LAG],
@@ -375,21 +390,21 @@ EXPERIMENTS = [
                # A = 0, two periods around P_min(n) per n (the T1.3 period of each n is the unsaturated reference)
                lambda r: _star_fanout(r) and not _t13_period(r),
                ["n", "period_ms"], [*TARDY, ("lag_trend_us_per_s", "lag trend [µs/s]"), *LAG, ("metric_p99_us", "p99 [µs]")],
-               [("period_ms", "lag"), ("period_ms", "lag_trend")], expected=("tardy", "saturation"),
+               [("period_ms", "lag"), ("period_ms", "lag_trend")], expected=("tardy", "saturation", "shutdown"),
                planned=(31, 63, 95), compare=("T1.3",), findings=t22_findings),
     Experiment("T2.3", "FullyConnected, all destinations: stress test", "RQ2",
                "Messages per round ~ n²: from some n on, the round completion time (round start until the last pong) "
                "exceeds the period, so rounds stay incomplete.",
                lambda r: _is("FullyConnected")(r) and _true(r, "to_all"), ["n"],
                [*METRIC, ("incomplete_round_fraction", "incomplete rounds"), *TARDY, *LAG],
-               [("n", "metric"), ("n", "incomplete_rounds"), ("n", "tardy")], expected=("tardy", "saturation"), planned=(4, 8, 16, 24, 32),
+               [("n", "metric"), ("n", "incomplete_rounds"), ("n", "tardy")], expected=("tardy", "saturation", "shutdown"), planned=(4, 8, 16, 24, 32),
                findings=t23_findings),
     Experiment("T2.5", "Fan-in on the star (replies)", "RQ2, RQ3",
                "Larger aggregation window D (reply_after): more complete aggregates, fewer late replies, higher latency of the aggregate.",
                lambda r: _is("Star")(r) and _true(r, "replies"), ["n", "reply_after_ms", "sender_maxwait_ms"],
                [("completeness", "complete"), ("late_reply_fraction", "late / reply"),
                 ("aggregate_lag_p99_us", "agg. lag p99 [µs]"), ("metric_p50_us", "latency p50 [µs]")],
-               [("reply_after_ms", "completeness"), ("reply_after_ms", "aggregate_lag")], expected=("tardy",),
+               [("reply_after_ms", "completeness"), ("reply_after_ms", "aggregate_lag")], expected=("tardy", "shutdown"),
                planned=(15, 31), findings=t25_findings, next=t25_next),
     # Experiments added on 2026-11-27 / 2026-12-02. Runs are assigned by their tag (-e); the rules only catch untagged
     # runs that no experiment above takes.
@@ -412,7 +427,7 @@ EXPERIMENTS = [
                "n = 115 is far above the embedded sender's (≈ 0.5–0.7 fps).",
                lambda r: r.get("benchmark") == "Star" and r.get("native_federates") == "sender",
                ["replies", "period_ms"], [*METRIC, *TARDY, ("lag_trend_us_per_s", "lag trend [µs/s]"), *LAG],
-               [("period_ms", "lag"), ("period_ms", "lag_trend")], expected=("tardy", "saturation"),
+               [("period_ms", "lag"), ("period_ms", "lag_trend")], expected=("tardy", "saturation", "shutdown"),
                planned=(False, True)),
 ]
 BY_ID = {e.id: e for e in EXPERIMENTS}

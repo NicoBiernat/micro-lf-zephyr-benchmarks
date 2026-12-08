@@ -61,6 +61,10 @@ class Run:
     positions: pd.Series | None  # id -> position (see bank_index) from build.json, None without
     # id -> "zephyr" or "native" (federate on a Linux host, native_federates) from build.json; empty without
     platforms: dict = field(default_factory=dict)
+    # measurements from this logical time on are excluded from the statistics (cool-down): one period before the first
+    # shutdown request. The stop is flooded without lead time, so the last frame/round is handled while the federates
+    # stop (Star: latencies up to one period, tardy chunks). None without a request.
+    cooldown_start: int | None = None
 
     @property
     def name(self):
@@ -73,7 +77,7 @@ class Run:
 
     @property
     def steady(self):
-        """Measurements after the warm-up."""
+        """Measurements after the warm-up and before the cool-down."""
         return self.measurements[self.measurements["steady"]]
 
     @property
@@ -170,9 +174,27 @@ def load_run(path, overrides, warmup_s):
         run.platforms = {int(f["id"]): f.get("platform", "zephyr") for f in federates}
     m = run.measurements
     m["t"] = (m["logical"] - start) / NS_PER_S
+    run.cooldown_start = _cooldown_start(run)
     m["steady"] = m["logical"] >= run.warmup_end
+    if run.cooldown_start is not None:
+        m["steady"] &= m["logical"] < run.cooldown_start
     m["x"] = run.x(m["id"])
     return run
+
+
+def _cooldown_start(run):
+    """One period (from the parameters, else the median spacing of the measured tags) before the first requested
+    shutdown tag; None without a request."""
+    requested = run.shutdown["request_time"].dropna() if "request_time" in run.shutdown else pd.Series(dtype=float)
+    if requested.empty:
+        return None
+    period_ms = run.meta.get("period_ms")
+    if isinstance(period_ms, (int, float)) and period_ms > 0 and period_ms != float("inf"):
+        period = int(period_ms * 1e6)
+    else:
+        tags = pd.Series(run.measurements["logical"].unique()).sort_values()
+        period = int(tags.diff().median()) if len(tags) > 1 else 0
+    return int(requested.astype("int64").min()) - period
 
 
 def _roles(federates, bench):
