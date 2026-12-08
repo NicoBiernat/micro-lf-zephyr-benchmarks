@@ -1,0 +1,131 @@
+/**
+ * Lighthouse demo without frame messages: every node computes the windows of its own lamps.
+ *
+ * The animations of Lighthouse.ulf (lighthouse_animations.h) are pure functions of the elapsed logical time and the
+ * window (row, column). So no frame has to be sent: every node has a timer at the logical times of the frames
+ * (warmup + k * period) and computes its own up to 6 windows for that time. All federates have the same start tag,
+ * so the elapsed logical time of a frame is the same everywhere; the clock synchronization makes the logical times
+ * happen at the same physical time on all nodes. As in Metronome, a conductor is the clock-sync grandmaster and is
+ * connected to every node by a dummy star (for the startup and the clock sync only, it never carries a message).
+ *
+ * Comparison with Lighthouse.ulf (frame distribution): the same image, but a room can only deviate by the
+ * clock-sync error plus the lag of its node, not by the network latency; no `after` is needed. Only animations that
+ * are computable from (t, row, col) are possible (no external frames).
+ *
+ * Late indicator (late_indicator = true): a node whose frame reaction starts with a lag (physical - logical time)
+ * above late_threshold shows the complementary colors (lh_complement) for late_hold.
+ *
+ * Every node records the lag of the first N_MEASUREMENTS frames (as Metronome); the run ends at the timeout
+ * (`timeout`, below the board watchdog of 900 s minus the startup).
+ *
+ * Usual configuration: the conductor on the server and the nodes on all controllers with lamps:
+ *   native_federates=conductor channel=tcp first_node_id=13 n_nodes=119 period=33ms
+ */
+preamble {=
+    #include "benchmark.h"
+=}
+
+@logging("WARN")
+@timeout(300s) // config: timeout
+federated reactor(
+    n_nodes: int = 1,
+    warmup: time = 5s,
+    period: time = 33ms,
+    animation: int = 0, // LH_ANIM_...: 0 cycle, 1 wave, 2 text, 3 colors, 4 bar
+    cycle_time: time = 20s,
+    late_indicator: bool = true,
+    late_threshold: time = 10ms,
+    late_hold: time = 200ms,
+    first_node_id: int = 14
+) {
+    @clock_sync(grandmaster=true)
+    @interface_coap(name="coap0", address="192.168.1.13")
+    conductor = new Conductor()
+
+    @maxwait(0) // never wait for the (unused) sync input, the frames are driven by the local timer only
+    @interface_coap(name="coap0", address="192.168.1.14") // address: first_node_id
+    nodes = new[n_nodes] Node(
+        warmup = warmup,
+        period = period,
+        animation = animation,
+        cycle_time = cycle_time,
+        late_indicator = late_indicator,
+        late_threshold = late_threshold,
+        late_hold = late_hold
+    )
+
+    // star from the conductor to all nodes (for startup and clock sync only, no messages are sent)
+    (conductor.sync_out)+ -> nodes.sync
+}
+
+// Keeps the time: the clock-sync grandmaster, connected to every node, but it shows nothing.
+reactor Conductor {
+    output sync_out: void // only connected to the nodes, never set
+
+    reaction(startup) {=
+        record_startup(env); // federation startup time, see lf_main.c
+        printf("LighthouseLocal: conductor (clock-sync grandmaster)\n");
+    =}
+
+    reaction(shutdown) {=
+        record_shutdown(env); // federation shutdown time, see lf_main.c
+        printf("LighthouseLocal: conductor shutdown\n");
+    =}
+}
+
+reactor Node(
+    bank_index: int = 0,
+    warmup: time = 5s,
+    period: time = 33ms,
+    animation: int = 0,
+    cycle_time: time = 20s,
+    late_indicator: bool = true,
+    late_threshold: time = 10ms,
+    late_hold: time = 200ms
+) {
+    preamble {=
+        #include "lamps.h"
+        #include "lighthouse_windows.h"
+        #include "lighthouse_animations.h"
+    =}
+
+    input sync: void // only used to connect the nodes to the conductor, never set
+
+    timer frame(warmup, period)
+
+    state late_until: instant_t = 0 // logical time until which the late indicator is shown
+    state late: int = 0 // number of frames that started with a lag above late_threshold
+
+    reaction(startup) {=
+        record_startup(env); // federation startup time, see lf_main.c
+        if (lamps_init(lh_num_lamps(node_id())) < 0) {
+            printf("Node #%d: lamp SPI not ready\n", self->bank_index);
+        }
+        lamps_set_all(0, 0, 0);
+    =}
+
+    reaction(frame) {=
+        instant_t logical = env->get_logical_time(env);
+        instant_t physical = env->get_physical_time(env);
+        new_measurement(logical, physical, logical); // lag = physical - logical (the first N_MEASUREMENTS frames)
+
+        if (physical - logical > self->late_threshold) {
+            self->late++;
+            if (self->late_indicator) self->late_until = logical + self->late_hold;
+        }
+        bool mark = logical < self->late_until;
+        int64_t t = env->get_elapsed_logical_time(env) - self->warmup; // animation time: 0 at the first frame
+        int start = lh_start_idx(node_id());
+        for (int j = 0; j < lamps_count(); j++) {
+            lh_rgb_t c = lh_frame(self->animation, self->cycle_time, t, (start + j) / LH_COLS, (start + j) % LH_COLS);
+            if (mark) c = lh_complement(c);
+            lamp_set_color(j, c.r, c.g, c.b);
+        }
+    =}
+
+    reaction(shutdown) {=
+        record_shutdown(env); // federation shutdown time, see lf_main.c
+        lamps_set_all(0, 0, 0);
+        printf("Node #%d shutdown (%d late frames)\n", self->bank_index, self->late);
+    =}
+}
