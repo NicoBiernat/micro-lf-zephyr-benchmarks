@@ -99,6 +99,11 @@ elseif (LF_SHARED_FEDERATE_BUILD)
   target_link_libraries(${LF_MAIN_TARGET} PUBLIC reactor-uc)
 else()
   lf_build_generated_code(${LF_MAIN_TARGET} ${LF_SRC_GEN_DIR}/${FEDERATE} ${CUSTOM_MAIN})
+  # The federate's LF address (generated next to its code, see lf_federate_ipv4 in lf_main.c). The shared build
+  # picks it up with the other federate sources.
+  if (EXISTS ${LF_SRC_GEN_DIR}/${FEDERATE}/federate_address.c)
+    target_sources(${LF_MAIN_TARGET} PRIVATE ${LF_SRC_GEN_DIR}/${FEDERATE}/federate_address.c)
+  endif()
 endif()
 
 # Lighthouse lamp driver (SPI1), usable from all LF programs via #include "lamps.h"

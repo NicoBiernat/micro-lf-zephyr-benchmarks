@@ -31,7 +31,9 @@
 
 uint8_t random_byte(void);
 
-// Id of this node (controller): the last byte of its IP address, set by linc-boot. 0 on a Linux host.
+// Id of this node (controller), set by linc-boot: the last byte of its linc address 192.168.1.<id>. 0 on a Linux host.
+// Not necessarily the last byte of the federate's LF address (see lf_federate_ipv4 in lf_main.c): lamps and
+// windows use this id.
 uint8_t node_id(void);
 
 #endif

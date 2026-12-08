@@ -14,6 +14,8 @@
     run.json            optional: build.json of the build (metrics-collector -build; program, parameters, configured
                         literals and the federates with id, instance and bank index) or the benchmark and parameters
                         given by hand (metrics-collector -name ... -param key=value)
+    placement.json      optional (run_benchmarks.py): the controller (board) each federate ran on; without it the
+                        id is the board
 
 <id> is the last byte of the IP address of the federate. With build.json, the role (special federate, position in
 the bank or chain) of every id is known. Without, the federates are assumed to have consecutive ids, starting at
@@ -61,6 +63,8 @@ class Run:
     positions: pd.Series | None  # id -> position (see bank_index) from build.json, None without
     # id -> "zephyr" or "native" (federate on a Linux host, native_federates) from build.json; empty without
     platforms: dict = field(default_factory=dict)
+    # id -> controller id (board) from placement.json (run_benchmarks.py); runs without it: the board is the id
+    controllers: dict = field(default_factory=dict)
     # measurements from this logical time on are excluded from the statistics (cool-down): one period before the first
     # shutdown request. The stop is flooded without lead time, so the last frame/round is handled while the federates
     # stop (Star: latencies up to one period, tardy chunks). None without a request.
@@ -172,6 +176,9 @@ def load_run(path, overrides, warmup_s):
               clock_rounds, grandmasters, startup, tardy, shutdown, runtime, expected_ids, positions)
     if federates is not None:
         run.platforms = {int(f["id"]): f.get("platform", "zephyr") for f in federates}
+    if (path / "placement.json").exists():
+        placed = json.loads((path / "placement.json").read_text())["federates"]
+        run.controllers = {int(f["id"]): int(f["controller"]) for f in placed}
     m = run.measurements
     m["t"] = (m["logical"] - start) / NS_PER_S
     run.cooldown_start = _cooldown_start(run)

@@ -346,16 +346,24 @@ static void link_mgmt_handler(struct net_mgmt_event_callback *cb,
     }
 }
 
-static int init_network(uint8_t id) {
+// LF address of this federate. federate_address.c (generated per federate by scripts/benchmark_config.py, see
+// build_benchmark.sh and build.sh) overrides this weak default with the address lfc assigned to the federate. All
+// zero (no generated file, e.g. a non-federated program): the controller's own address 192.168.1.<id>.
+// 192.168.1.x is pinned: it only runs on controller x (programs with lamps). 192.168.2.x (and any other address)
+// is free: the federate runs on whichever controller run_benchmarks.py flashes it to.
+__attribute__((weak)) const uint8_t lf_federate_ipv4[4] = {0, 0, 0, 0};
+
+static int init_network(uint8_t id, const uint8_t ip[4]) {
     struct net_if *iface = net_if_get_default();
 
-    // MAC
+    // MAC: from the controller id (unique per board), not from the LF address. A board that still runs linc-boot
+    // has the same MAC, so two boards never share one.
     uint8_t mac_addr[6] = { 0x42, 0x6C, 0x69, 0x6e, 0x6b, (uint8_t)id };
     struct ethernet_req_params eth_params;
     memcpy(eth_params.mac_address.addr, mac_addr, sizeof(mac_addr));
 
     // IP
-    struct in_addr addr = {{{ 192, 168, 1, (uint8_t)id}}};
+    struct in_addr addr = {{{ ip[0], ip[1], ip[2], ip[3] }}};
     // NETMASK
     struct in_addr netmask = {{{ 255, 255, 0, 0}}};
     // GATEWAY
@@ -453,9 +461,21 @@ static int init(void) {
         return -1;
     }
 
-    // printf("Initializing network interface...\n");
     own_id = (uint8_t)id;
-    ret = init_network(id);
+    uint8_t ip[4] = { 192, 168, 1, (uint8_t)id };
+    if (lf_federate_ipv4[0] != 0) {
+        memcpy(ip, lf_federate_ipv4, sizeof(ip));
+    }
+    if (ip[0] == 192 && ip[1] == 168 && ip[2] == 1 && ip[3] != id) {
+        // A pinned federate (e.g. a program with lamps) flashed to the wrong controller: do not start.
+        printk("Federate address 192.168.1.%u is pinned to controller %u, but this is controller %u\n", ip[3], ip[3],
+               id);
+        return -1;
+    }
+    printf("IP=%u.%u.%u.%u\n", ip[0], ip[1], ip[2], ip[3]);
+
+    // printf("Initializing network interface...\n");
+    ret = init_network(id, ip);
     if (ret < 0) {
         return ret;
     }
