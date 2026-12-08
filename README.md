@@ -117,7 +117,7 @@ With `west`, CMake arguments are separated from `west` arguments with a `--`.
 ## Building configurations of a federated benchmark
 
 `build_benchmark.sh` builds one or more configurations of a federated program, each into its own directory
-`builds/<name>` with one firmware per federate (`<id>.bin`, id = last byte of the federate's IP), the configured
+`builds/<name>` with one firmware per federate (`<id>.bin`, id = last byte of the federate's LF address), the configured
 source and a `build.json` (program, parameters, versions, build id and the federates with id, IP, instance and bank
 index).
 
@@ -138,6 +138,20 @@ Several values per key build every combination:
 annotations of all federates (the addresses stay) and, for TCP, adds a Kconfig overlay with TCP, POSIX threads and
 socket limits sized to the largest number of peers of a federate in the build.
 
+### Placement: LF addresses and boards
+
+A board has two addresses: its controller id from linc-boot (linc address `192.168.1.<id>`, MAC, `node_id()`, lamps)
+and the LF address of the federate it runs, which the firmware takes from the generated `federate_address.c`
+(`lf_federate_ipv4`, see `src/lf_main.c`). The sources give every federate the address of its controller,
+`192.168.1.<id>`. The build key `placement` decides what happens with it:
+- `placement=free` (default without lamps): the addresses move to `192.168.2.<id>` (same last byte). The federate can
+  run on any board; `run_benchmarks.py` puts it on controller `<id>` if that board is available, else on a spare.
+- `placement=pinned` (default for programs that drive lamps: `lamps=true`, or `lamps_init` without a `lamps`
+  parameter, e.g. RunningLight; and every program built with `build.sh`): the address stays
+  `192.168.1.<id>`, and the firmware only starts on controller `<id>` (on any other board it reboots into linc).
+
+With `linc-updater -multi-binary` by hand, the binaries are flashed by name, i.e. federate `<id>` on controller `<id>`.
+
 Every binary uploads the build id of its configuration with its measurements, so the metrics-collector only accepts
 results of firmware from the build directory it was started on:
 
@@ -150,6 +164,9 @@ The collector writes the results to `<results>/<name>` (`-results`, default `res
 directory).
 
 To run several builds one after the other, use `scripts/run_benchmarks.py` on the server. Per build, it:
+- places the federates on the boards that run linc (pinned ones on their controller, free ones on their preferred
+  controller or a spare from the pool `--boards 13-131` without `--exclude 14-16`, the DLAN boards) and writes
+  `placement.json` to the run's logs and results (the analysis adds the board as `controller` to `federates.csv`);
 - starts the collectors and the native federates;
 - updates the boards with one `linc-updater` per contiguous id range, and retries failed boards;
 - waits for all uploads and for every board to be back in linc;
@@ -157,6 +174,7 @@ To run several builds one after the other, use `scripts/run_benchmarks.py` on th
 
 ```sh
 ./run_benchmarks.py builds/T1.3-Star-*   # metrics-collector, log-collector, linc-updater and the key next to it; see --help
+./run_benchmarks.py --exclude 14-16,101 builds/...   # never use board .101 (a dead board is replaced anyway)
 ```
 
 Build options that are not literals in the source:

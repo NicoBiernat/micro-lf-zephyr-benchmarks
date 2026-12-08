@@ -17,14 +17,24 @@ server, in any directory (Python >= 3.8, standard library only):
 
 The results go to ./results/<name> (--results), the logs of every run to ./run-logs/<run>/ (--logs).
 
+Placement: a federate's LF address and its board (controller id, linc address 192.168.1.<id>) are separate (see
+placement in scripts/benchmark_config.py). A pinned federate (LF address 192.168.1.<id>, programs with lamps and
+builds before placement existed) runs on controller <id>. A free federate (192.168.2.<k>) runs on controller <k> if
+that board is in the pool and runs linc, otherwise on a spare: the lowest pool board that runs linc and that no other
+federate wants. The pool is --boards without --exclude (default 13-131 without the DLAN boards 14-16), so a dead board
+only needs `--exclude <id>` (or nothing: it is replaced by a spare automatically). The placement is written to
+<logs>/<run>/placement.json and to the results directory of the run.
+
 Per build directory (from build_benchmark.sh):
- 1. Pre-flight: every board of the build must run linc (answers linc's get-version request on UDP port 80). Boards of
-    a previous run that is still going are waited for, at most --linc-wait (the task watchdog resets a board after
-    900 s at the latest). A board that never answers stops the batch (or, with --keep-going, skips this run).
+ 1. Pre-flight and placement: every pinned board must run linc (answers linc's get-version request on UDP port 80).
+    Boards of a previous run that is still going are waited for, at most --linc-wait (the task watchdog resets a board
+    after 900 s at the latest); the preferred boards of free federates at most --spare-wait, then they are replaced by
+    spares. A missing pinned board or too few boards stop the batch (or, with --keep-going, skip this run).
  2. Starts the metrics-collector (-build), the log-collector (network logs of the run) and the native federates of
     the build (e.g. the Star sender on this host).
- 3. Updates the boards with linc-updater, one updater per contiguous range of ids (the ids in between, e.g. the
-    skipped DLAN boards .14-.16, are not touched). A board is updated when the updater reports the transfer as
+ 3. Updates the boards with linc-updater, one updater per contiguous range of controller ids (the ids in between,
+    e.g. the skipped DLAN boards .14-.16, are not touched). The updater serves <id>.bin by controller id, so the
+    binaries are copied to <logs>/<run>/firmware/<controller>.bin first (removed after the update). A board is updated when the updater reports the transfer as
     complete and the board stops answering linc (it rebooted into the benchmark). Failed boards (still in linc after
     --update-timeout, or a failed transfer) are retried one by one, up to --retries times. A board that does not answer
     linc at all cannot be updated: the batch stops (the run could not start without it).
@@ -41,6 +51,7 @@ import argparse
 import json
 import os
 import re
+import shutil
 import signal
 import socket
 import subprocess
@@ -240,7 +251,46 @@ def update_boards(args, build_dir, logdir, ids, status):
 
 
 def zephyr_ids(info):
+    """LF ids (last byte of the LF address = name of the binary <id>.bin) of the Zephyr federates."""
     return [f["id"] for f in info["federates"] if f.get("platform", "zephyr") == "zephyr"]
+
+
+def parse_ids(text):
+    """Controller ids from e.g. "13-131" or "14-16,101" ('' = none)."""
+    ids = set()
+    for part in filter(None, (p.strip() for p in text.split(","))):
+        lo, _, hi = part.partition("-")
+        if not lo.isdigit() or (hi and not hi.isdigit()):
+            raise argparse.ArgumentTypeError(f"not an id or range of ids: {part}")
+        ids |= set(range(int(lo), int(hi or lo) + 1))
+    return ids
+
+
+def place(feds, pool, alive):
+    """Placement {LF id: controller id} of the Zephyr federates (see the module doc). feds: build.json federates;
+    pool: allowed controllers; alive: controllers that run linc. Raises ValueError if it is not possible."""
+    placement = {}
+    pinned = [f["id"] for f in feds if f.get("pinned", True)]  # builds before placement existed are pinned
+    free = sorted(f["id"] for f in feds if not f.get("pinned", True))
+    if missing := [i for i in pinned if i not in alive]:
+        raise ValueError(f"pinned boards not in linc: {fmt_ids(missing)}")
+    placement.update({i: i for i in pinned})
+    wanted = {k for k in free if k in pool and k in alive and k not in placement.values()}
+    placement.update({k: k for k in sorted(wanted)})
+    spares = sorted((pool & alive) - set(placement.values()) - set(free))
+    rest = [k for k in free if k not in placement]
+    if len(rest) > len(spares):
+        raise ValueError(f"{len(feds)} federates, but only {len(placement) + len(spares)} boards in the pool run linc")
+    placement.update(dict(zip(rest, spares)))
+    return placement
+
+
+def stage_firmware(build_dir, staging, placement):
+    """<staging>/<controller>.bin: the binary of the federate placed on that controller (the updater serves <id>.bin
+    by controller id)."""
+    staging.mkdir(parents=True, exist_ok=True)
+    for lf_id, controller in placement.items():
+        shutil.copyfile(build_dir / f"{lf_id}.bin", staging / f"{controller}.bin")
 
 
 def start_natives(info, build_dir, logdir):
@@ -256,20 +306,58 @@ def start_natives(info, build_dir, logdir):
     return procs
 
 
+def plan_boards(args, feds):
+    """Waits for the boards the federates prefer (pinned: --linc-wait, free: --spare-wait) and places them.
+    Returns (placement, reason why not)."""
+    pinned = {f["id"] for f in feds if f.get("pinned", True)}
+    preferred = {f["id"] for f in feds if not f.get("pinned", True)} & args.pool
+    now = time.monotonic()
+    missing = wait_linc(pinned, now + args.linc_wait, "pre-flight (pinned)")
+    if missing:
+        return None, f"pinned boards not in linc: {fmt_ids(missing)}"
+    wait_linc(preferred, now + args.spare_wait, "pre-flight")
+    try:
+        return place(feds, args.pool, linc_alive(args.pool)), ""
+    except ValueError as e:
+        return None, str(e)
+
+
+def results_dir(collector, timeout=10):
+    """The results directory the metrics-collector writes to (from its output)."""
+    end = time.monotonic() + timeout
+    while time.monotonic() < end:
+        if m := re.search(r"Writing results to (.+)", collector.text()):
+            return Path(m.group(1).strip())
+        time.sleep(0.5)
+    return None
+
+
 def run_one(args, build_dir, batch_log):
     info = json.loads((build_dir / "build.json").read_text())
-    name, ids = info["name"], zephyr_ids(info)
+    name = info["name"]
+    feds = [f for f in info["federates"] if f.get("platform", "zephyr") == "zephyr"]
     started = datetime.now()
     logdir = Path(args.logs) / f"{name}-{started:%Y%m%dT%H%M%S}"
     logdir.mkdir(parents=True)
     status = {"build": name, "build_id": info["build_id"], "started": started.isoformat(timespec="seconds"),
-              "boards": len(ids), "retried": [], "notes": []}
-    log(f"=== {name}: {len(ids)} boards ({fmt_ids(ids)}), {len(info['federates']) - len(ids)} native")
+              "boards": len(feds), "retried": [], "notes": []}
+    log(f"=== {name}: {len(feds)} boards, {len(info['federates']) - len(feds)} native")
 
-    missing = wait_linc(ids, time.monotonic() + args.linc_wait, "pre-flight")
-    if missing:
-        status.update(result="not started", missing_linc=sorted(missing))
-        return finish(status, logdir, batch_log, f"boards not in linc: {fmt_ids(missing)}")
+    placement, reason = plan_boards(args, feds)
+    if placement is None:
+        status.update(result="not started")
+        return finish(status, logdir, batch_log, reason)
+    ids = set(placement.values())  # controller ids from here on
+    moved = {k: c for k, c in placement.items() if k != c}
+    status["placement"] = {str(k): c for k, c in sorted(placement.items())}
+    log(f"  boards {fmt_ids(ids)}" + (f"; on spares: {', '.join(f'{k}->{c}' for k, c in sorted(moved.items()))}"
+                                      if moved else ""))
+    placement_json = json.dumps({"federates": [{"id": f["id"], "ip": f["ip"], "federate": f["federate"],
+                                                "controller": placement[f["id"]], "pinned": f.get("pinned", True)}
+                                               for f in feds]}, indent=2) + "\n"
+    (logdir / "placement.json").write_text(placement_json)
+    staging = logdir / "firmware"
+    stage_firmware(build_dir, staging, placement)
 
     procs = [Proc("metrics-collector", [args.collector, "-build", str(build_dir.resolve()), "-results",
                                         str(Path(args.results).resolve())], logdir)]
@@ -277,9 +365,14 @@ def run_one(args, build_dir, batch_log):
         procs.append(Proc("log-collector", [args.log_collector, "-dir", str(logdir.resolve())], logdir))
     try:
         time.sleep(1)
+        if (res := results_dir(procs[0])) is not None and res.is_dir():
+            (res / "placement.json").write_text(placement_json)
+        else:
+            status["notes"].append("results directory unknown: placement.json only in the log directory")
         procs += start_natives(info, build_dir, logdir)
         t_update = time.monotonic()
-        failed, unreachable = update_boards(args, build_dir, logdir, ids, status)
+        failed, unreachable = update_boards(args, staging, logdir, ids, status)
+        shutil.rmtree(staging, ignore_errors=True)
         status["update_s"] = round(time.monotonic() - t_update)
         if failed or unreachable:
             status.update(update_failed=sorted(failed), unreachable=sorted(unreachable))
@@ -345,6 +438,12 @@ def main():
                          "board by then)")
     ap.add_argument("--linc-wait", type=float, default=WATCHDOG_S + 60,
                     help="seconds to wait for boards that are not in linc before a run")
+    ap.add_argument("--boards", type=parse_ids, default=parse_ids("13-131"),
+                    help="controller ids the federates may run on (default 13-131)")
+    ap.add_argument("--exclude", type=parse_ids, default=parse_ids("14-16"),
+                    help="controller ids never used, e.g. 14-16,101 (default 14-16: the DLAN boards)")
+    ap.add_argument("--spare-wait", type=float, default=30,
+                    help="seconds to wait for the preferred board of a free federate before using a spare")
     ap.add_argument("--keep-going", action="store_true",
                     help="continue with the next build when a board is missing (default: stop the batch)")
     args = ap.parse_args()
@@ -355,6 +454,7 @@ def main():
             ap.error(f"{t} not found (see --help)")
     args.updater, args.private_key = str(Path(args.updater).resolve()), str(Path(args.private_key).resolve())
     args.updater_dir = str(Path(args.updater).parent)
+    args.pool = args.boards - args.exclude
     for b in args.builds:
         if not (b / "build.json").exists():
             ap.error(f"{b} has no build.json")

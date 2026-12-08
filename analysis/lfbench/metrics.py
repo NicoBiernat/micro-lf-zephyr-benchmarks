@@ -172,6 +172,8 @@ def federate_table(run, threshold_ns):
     growth = growth[growth["synced_time"] >= run.warmup_end].groupby("id")["growth"]
     t = pd.DataFrame(index=pd.Index(sorted(set(run.ids) | set(run.expected_ids or [])), name="id"))
     t["has_results"] = t.index.isin(run.ids)
+    # the board the federate ran on (placement.json of run_benchmarks.py; without it the id is the board)
+    t["controller"] = [run.controllers.get(i, i) for i in t.index]
     t["bank_index"] = run.bank_index(t.index)
     t["special"] = t.index == run.special_id
     t["measurements"] = run.measurements.groupby("id").size()

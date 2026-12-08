@@ -112,6 +112,9 @@ function copy_federate_artifacts {
 }
 
 echo "Building as FEDERATED"
+# federate_address.c: the LF address of every Zephyr federate (see lf_federate_ipv4 in src/lf_main.c). The addresses
+# of the source are used as they are: 192.168.1.<id> is pinned to controller <id>.
+python3 scripts/benchmark_config.py address src-gen/${LF_MAIN}
 
 # Federates for a Linux host (@platform("NATIVE"), federate.json "platform": "native") are built with
 # native/CMakeLists.txt, each in its own build directory; the loops below only build the Zephyr federates.
