@@ -1,28 +1,12 @@
 package records
 
-import "fmt"
-
-// Measurements are the measurements of one federate, all in nanoseconds. They are written to <id>.csv with the
-// lag, which is not sent but computed here: lag = physical - logical (signed: may be negative with clock sync).
+// Measurements are the measurements of one federate, all in nanoseconds, the same number of each. They are written
+// to <id>.csv with the lag, which is not sent but computed here: lag = physical - logical (signed: may be negative
+// with clock sync).
 type Measurements struct {
 	Logical  []int64
 	Physical []int64
 	Latency  []int64
-}
-
-// DecodeMeasurements decodes the measurement fields (logical, physical, latency) with count values each.
-func DecodeMeasurements(logical, physical, latency []byte, count int) (*Measurements, error) {
-	var values [3][]int64
-	for f, raw := range [][]byte{logical, physical, latency} {
-		if len(raw) != count*8 {
-			return nil, fmt.Errorf("field %d has %d bytes, expected %d", f, len(raw), count*8)
-		}
-		var err error
-		if values[f], err = decodeAll[int64](raw, fmt.Sprintf("field %d", f)); err != nil {
-			return nil, err
-		}
-	}
-	return &Measurements{Logical: values[0], Physical: values[1], Latency: values[2]}, nil
 }
 
 // Table is <id>.csv. It is appended to, so an upload never overwrites an earlier one of the same node.

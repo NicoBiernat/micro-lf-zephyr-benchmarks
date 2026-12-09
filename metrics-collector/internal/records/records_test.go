@@ -1,7 +1,6 @@
 package records_test
 
 import (
-	"encoding/binary"
 	"os"
 	"path/filepath"
 	"testing"
@@ -10,50 +9,13 @@ import (
 	"metrics-collector/internal/records"
 )
 
-// The records must have the sizes of the firmware's structs.
-func TestRecordSizes(t *testing.T) {
-	for _, tc := range []struct {
-		name   string
-		record any
-		size   int
-	}{
-		{"ClockSyncRecord", records.ClockSyncRound{}, 40},
-		{"startup record", records.Startup{}, 32},
-		{"shutdown record", records.Shutdown{}, 56},
-		{"RuntimeRecord", records.Runtime{}, 264},
-	} {
-		if got := binary.Size(tc.record); got != tc.size {
-			t.Errorf("%s: %d bytes, the firmware sends %d", tc.name, got, tc.size)
-		}
-	}
-}
-
-// Every record round-trips through its encoding and is written as the expected CSV file.
+// Every record is written as the expected CSV file.
 func TestSave(t *testing.T) {
-	startup, err := records.DecodeRecord[records.Startup](fixtures.Encode(fixtures.Startup), "startup")
-	if err != nil {
-		t.Fatal(err)
-	}
-	shutdown, err := records.DecodeRecord[records.Shutdown](fixtures.Encode(fixtures.Shutdown), "shutdown")
-	if err != nil {
-		t.Fatal(err)
-	}
-	runtime, err := records.DecodeRuntime(fixtures.Encode(fixtures.Runtime()))
-	if err != nil {
-		t.Fatal(err)
-	}
-	clockSync, err := records.DecodeCounted[records.ClockSyncRound](5, fixtures.Encode(fixtures.ClockSyncRounds),
-		"clock-sync records", "rounds")
-	if err != nil {
-		t.Fatal(err)
-	}
-	measurements, err := records.DecodeMeasurements(fixtures.I64s(100, 200), fixtures.I64s(90, 210),
-		fixtures.I64s(5, 6), 2)
-	if err != nil {
-		t.Fatal(err)
-	}
+	startup, shutdown, runtime := fixtures.Startup, fixtures.Shutdown, fixtures.Runtime()
+	clockSync := &records.Counted[records.ClockSyncRound]{Total: 5, Stored: fixtures.ClockSyncRounds}
+	measurements := &records.Measurements{Logical: []int64{100, 200}, Physical: []int64{90, 210}, Latency: []int64{5, 6}}
 	r := &records.Results{Measurements: measurements, Tardy: &records.Counted[int64]{Total: 3, Stored: []int64{10}},
-		ClockSync: clockSync, Startup: startup, Shutdown: shutdown, Runtime: runtime}
+		ClockSync: clockSync, Startup: &startup, Shutdown: &shutdown, Runtime: &runtime}
 
 	dir := t.TempDir()
 	for range 2 { // <id>.csv is appended to, the other files are replaced
@@ -93,34 +55,5 @@ func TestShutdownNotRequested(t *testing.T) {
 	if got := s.Table().Rows[0]; len(got) != 9 || got[4] != "" || got[5] != "" || got[6] != "" || got[7] != "300" ||
 		got[8] != "" {
 		t.Fatalf("got row %q, want empty request columns", got)
-	}
-}
-
-func TestDecodeErrors(t *testing.T) {
-	other := fixtures.Runtime()
-	other.Version = 2
-	versionTwo := fixtures.Encode(other)
-	other = fixtures.Runtime()
-	other.NumEvents = 13
-	moreEvents := fixtures.Encode(other)
-	for name, decode := range map[string]func() error{
-		"runtime version 2":  func() error { _, err := records.DecodeRuntime(versionTwo); return err },
-		"13 runtime events":  func() error { _, err := records.DecodeRuntime(moreEvents); return err },
-		"short runtime":      func() error { _, err := records.DecodeRuntime(make([]byte, 10)); return err },
-		"short startup":      func() error { _, err := records.DecodeRecord[records.Startup]([]byte{1}, "s"); return err },
-		"values, no total":   func() error { _, err := records.DecodeCounted[int64](-1, make([]byte, 8), "v", "u"); return err },
-		"more than total":    func() error { _, err := records.DecodeCounted[int64](1, make([]byte, 16), "v", "u"); return err },
-		"partial value":      func() error { _, err := records.DecodeCounted[int64](1, make([]byte, 7), "v", "u"); return err },
-		"short measurements": func() error { _, err := records.DecodeMeasurements(nil, nil, nil, 1); return err },
-	} {
-		if decode() == nil {
-			t.Errorf("%s: accepted", name)
-		}
-	}
-	if r, err := records.DecodeRuntime(nil); r != nil || err != nil {
-		t.Errorf("no runtime record: got %v, %v", r, err)
-	}
-	if c, err := records.DecodeCounted[int64](-1, nil, "v", "u"); c != nil || err != nil {
-		t.Errorf("no counted values: got %v, %v", c, err)
 	}
 }

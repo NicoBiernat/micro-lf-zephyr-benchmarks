@@ -29,7 +29,7 @@ func TestDecode(t *testing.T) {
 	if r.Tardy.Total != 0 || len(r.Tardy.Stored) != 0 {
 		t.Fatalf("tardy %+v", r.Tardy)
 	}
-	// The CSV files are the same as with the legacy upload.
+	// The CSV files of the records.
 	for _, tab := range r.Tables() {
 		if tab.Suffix == "runtime" && csv(tab) != fixtures.RuntimeCSV || tab.Suffix == "clocksync" &&
 			csv(tab) != fixtures.ClockSyncCSV || tab.Suffix == "shutdown" && csv(tab) != fixtures.ShutdownCSV {

@@ -1,4 +1,4 @@
-// Package records decodes the records that a node uploads (measurements, tardy inputs, clock-sync rounds, startup,
+// Package records holds the records that a node uploads (measurements, tardy inputs, clock-sync rounds, startup,
 // shutdown and runtime record) and writes them as one CSV file per kind and node:
 //
 //	<id>.csv            measurements (measurements.go)
@@ -8,8 +8,7 @@
 //	<id>-shutdown.csv   shutdown record (lifecycle.go)
 //	<id>-runtime.csv    runtime record: dropped messages, CPU and stack use, CoAP and network counters (runtime.go)
 //
-// The records are decoded from the upload (package upload) or, for the legacy upload, from their little-endian
-// binary layout (package legacy; the field order and sizes of the types here are that layout).
+// The records are decoded from the upload by package upload.
 package records
 
 import (

@@ -3,8 +3,7 @@
 //
 //	<length: varint> <upload: length bytes>
 //
-// The collector answers with one status byte (StatusOK, StatusRejected or StatusBad) and closes the connection. The
-// legacy upload (builds before 2026-12-08) has its own port, see legacy.go.
+// The collector answers with one status byte (StatusOK, StatusRejected or StatusBad) and closes the connection.
 package tcp
 
 import (

@@ -7,7 +7,6 @@
 //	coap, tcp   the two transports, both active at the same time: CoAP (UDP port 5683, POST /upload, block-wise) and
 //	            TCP (port 1235, length-delimited)
 //	upload      decodes an upload (protobuf, generated code in pb), the same for both transports
-//	legacy      the binary upload of builds before 2026-12-08 (CoAP /m/..., TCP port 1234), still accepted
 //	collector   the uploads of all nodes of the run: build check and saving
 //	records     the records of an upload and their CSV files (<id>.csv, <id>-tardy.csv, <id>-clocksync.csv,
 //	            <id>-startup.csv, <id>-shutdown.csv, <id>-runtime.csv)
@@ -49,9 +48,8 @@ import (
 )
 
 const (
-	coapListenAddr      = "192.168.0.1:5683"
-	tcpListenAddr       = "192.168.0.1:1235"
-	legacyTCPListenAddr = "192.168.0.1:1234"
+	coapListenAddr = "192.168.0.1:5683"
+	tcpListenAddr  = "192.168.0.1:1235"
 )
 
 func main() {
@@ -90,10 +88,6 @@ func main() {
 	if err != nil {
 		log.Fatal(err)
 	}
-	legacyListener, err := net.Listen("tcp4", legacyTCPListenAddr)
-	if err != nil {
-		log.Fatal(err)
-	}
 	udp, err := coapNet.NewListenUDP("udp4", coapListenAddr)
 	if err != nil {
 		log.Fatal(err)
@@ -105,9 +99,8 @@ func main() {
 	}
 	c := collector.New(dir, build)
 	fmt.Println("Writing results to", dir)
-	fmt.Println("Listening for TCP on", tcpListenAddr, "and", legacyTCPListenAddr, "(legacy)")
+	fmt.Println("Listening for TCP on", tcpListenAddr)
 	go tcp.Serve(l, c)
-	go tcp.ServeLegacy(legacyListener, c)
 
 	fmt.Println("Listening for CoAP on", coapListenAddr)
 	log.Fatal(coap.NewServer(c).Serve(udp))

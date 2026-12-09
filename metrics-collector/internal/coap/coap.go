@@ -6,7 +6,6 @@
 // go-coap reassembles the blocks (it answers every block but the last one with 2.31 Continue) and answers a
 // retransmitted request (same message id, after a lost ACK) from its cache, so the handler gets each upload once, as
 // a whole. It answers with 2.04 Changed (saved), 4.03 Forbidden (firmware of another build) or 4.00 Bad Request.
-// The routes of the legacy upload (builds before 2026-12-08) are in legacy.go.
 package coap
 
 import (
@@ -40,7 +39,7 @@ func NewServer(c *collector.Collector) *server.Server {
 		options.WithBlockwise(true, blockwise.SZX1024, blockTimeout))
 }
 
-// NewRouter returns the routes of the upload (and of the legacy upload), which deliver to c.
+// NewRouter returns the route of the upload, which delivers to c.
 func NewRouter(c *collector.Collector) *mux.Router {
 	r := mux.NewRouter()
 	r.HandleFunc("/upload", post(func(id uint8, r *mux.Message) codes.Code {
@@ -51,7 +50,6 @@ func NewRouter(c *collector.Collector) *mux.Router {
 		fmt.Printf("Node %d: received %d bytes via CoAP\n", id, len(data))
 		return code(c.Receive(id, data))
 	}))
-	addLegacyRoutes(r, c)
 	return r
 }
 

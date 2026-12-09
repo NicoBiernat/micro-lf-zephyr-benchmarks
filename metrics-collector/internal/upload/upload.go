@@ -104,8 +104,7 @@ func runtime(rt *pb.Runtime) (*records.Runtime, error) {
 	if rt == nil {
 		return nil, nil
 	}
-	r := &records.Runtime{Version: records.RuntimeVersion, CyclesAll: rt.GetCyclesAll()}
-	r.NumEvents = uint32(len(r.Events))
+	r := &records.Runtime{CyclesAll: rt.GetCyclesAll()}
 	r.Milestones = [len(r.Milestones)]int64{math.MinInt64, math.MinInt64, math.MinInt64}
 	err := errors.Join(fill(r.Events[:], rt.GetEvents(), "events"),
 		fill(r.Milestones[:], rt.GetMilestones(), "milestones"), fill(r.Cycles[:], rt.GetCycles(), "cycle counts"),

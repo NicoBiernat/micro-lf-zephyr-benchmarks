@@ -1,10 +1,7 @@
-// Package fixtures provides records as the devices send them, their expected CSV files and encoders for the tests
-// of the other packages.
+// Package fixtures provides records, their expected CSV files and uploads for the tests of the other packages.
 package fixtures
 
 import (
-	"bytes"
-	"encoding/binary"
 	"math"
 
 	"google.golang.org/protobuf/proto"
@@ -15,29 +12,6 @@ import (
 
 // Never is NEVER of reactor-uc (math.MinInt64), e.g. a milestone that was not reached.
 const Never = math.MinInt64
-
-/* Encoding like the devices -------------------------------------------------------------------------- */
-
-func U32(v uint32) []byte { return binary.LittleEndian.AppendUint32(nil, v) }
-
-func I64s(values ...int64) []byte {
-	var raw []byte
-	for _, v := range values {
-		raw = binary.LittleEndian.AppendUint64(raw, uint64(v))
-	}
-	return raw
-}
-
-// Encode encodes a record (or a slice of records) like the devices: little-endian, without padding.
-func Encode(record any) []byte {
-	raw, err := binary.Append(nil, binary.LittleEndian, record)
-	if err != nil {
-		panic(err)
-	}
-	return raw
-}
-
-func Concat(parts ...[]byte) []byte { return bytes.Join(parts, nil) }
 
 /* Records and their CSV files ------------------------------------------------------------------------ */
 
@@ -83,7 +57,7 @@ const ClockSyncCSV = ClockSyncHeader +
 // and 100*i stack bytes, CoAP counter i is 20+i, net counter i is 30+i.
 func Runtime() records.Runtime {
 	var r records.Runtime
-	r.Version, r.NumEvents, r.CyclesAll = records.RuntimeVersion, uint32(len(r.Events)), 900
+	r.CyclesAll = 900
 	r.Milestones = [3]int64{1000, Never, Never}
 	for i := range r.Events {
 		r.Events[i] = uint32(i)

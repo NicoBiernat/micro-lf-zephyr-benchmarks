@@ -1,7 +1,5 @@
 // Package collector keeps the uploads of all nodes of one run, which arrive via CoAP and TCP, checks that they come
-// from the firmware of the run's build and saves their results. Receive takes an upload as the transports deliver
-// it (encoded, see package upload); StartUpload, Update, Finish and Accept are for the legacy uploads (package
-// legacy).
+// from the firmware of the run's build and saves their results.
 package collector
 
 import (
@@ -12,7 +10,6 @@ import (
 	"strings"
 	"sync"
 
-	"metrics-collector/internal/legacy"
 	"metrics-collector/internal/records"
 	"metrics-collector/internal/run"
 	"metrics-collector/internal/upload"
@@ -31,13 +28,12 @@ type Collector struct {
 	build *run.Build // build of the run, nil without
 
 	mu      sync.Mutex
-	uploads map[uint8]*legacy.Upload    // legacy CoAP uploads in progress or done, by node id
 	saved   map[uint8]bool              // nodes whose results are saved
 	digests map[uint8][sha256.Size]byte // digest of the last saved upload per node (Receive)
 }
 
 func New(dir string, build *run.Build) *Collector {
-	return &Collector{dir: dir, build: build, uploads: map[uint8]*legacy.Upload{}, saved: map[uint8]bool{},
+	return &Collector{dir: dir, build: build, saved: map[uint8]bool{},
 		digests: map[uint8][sha256.Size]byte{}}
 }
 
@@ -67,71 +63,6 @@ func (c *Collector) Receive(id uint8, data []byte) error {
 
 // Dir is the results directory of the run.
 func (c *Collector) Dir() string { return c.dir }
-
-// StartUpload starts a legacy CoAP upload of node id with the build id of its firmware (it starts with it).
-func (c *Collector) StartUpload(id uint8, buildID int64) error {
-	if err := c.check(id, buildID); err != nil {
-		return err
-	}
-	c.Update(id, func(u *legacy.Upload, _ bool) { u.BuildID = buildID })
-	return nil
-}
-
-// Update changes the upload of node id with fn. It starts a new one (fresh = true) if the node has none or its last
-// one is saved already (the node uploads again).
-func (c *Collector) Update(id uint8, fn func(u *legacy.Upload, fresh bool)) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	u := c.uploads[id]
-	fresh := u == nil || u.Saved
-	if fresh {
-		u = legacy.New()
-		c.uploads[id] = u
-	}
-	fn(u, fresh)
-}
-
-// Finish ends the upload of node id, of which count measurements are valid: it is checked, decoded and saved.
-// Finishing a saved upload again (a retransmission) does nothing.
-func (c *Collector) Finish(id uint8, count int) error {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	u := c.uploads[id]
-	if u == nil {
-		if count != 0 {
-			fmt.Printf("Node %d: done without data\n", id)
-			return ErrBadUpload
-		}
-		u = legacy.New()
-		c.uploads[id] = u
-	}
-	if u.Saved {
-		return nil
-	}
-	if err := c.check(id, u.BuildID); err != nil { // e.g. firmware without build id
-		return err
-	}
-	results, err := u.Decode(count)
-	if err != nil {
-		fmt.Printf("Node %d: %v\n", id, err)
-		return fmt.Errorf("%w: %v", ErrBadUpload, err)
-	}
-	c.saveLocked(id, results)
-	u.Saved = true
-	return nil
-}
-
-// Accept saves the complete results of node id, which a legacy TCP upload delivers at once, if they come from the
-// firmware of the build.
-func (c *Collector) Accept(id uint8, buildID int64, r *records.Results) error {
-	if err := c.check(id, buildID); err != nil {
-		return err
-	}
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	c.saveLocked(id, r)
-	return nil
-}
 
 // Saved reports whether the results of node id are saved.
 func (c *Collector) Saved(id uint8) bool {

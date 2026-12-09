@@ -174,8 +174,8 @@ from its arrays, without a copy in RAM; the metrics-collector decodes it with `g
 - TCP (`CONFIG_NET_TCP=y`, and the native federates): `<length: varint> <message>` to port 1235.
 
 The collector answers whether it saved the upload (CoAP: 2.04 / 4.03 / 4.00, TCP: one status byte); the firmware
-tries up to three times, and the collector saves a repeated upload only once. It still accepts the binary upload of
-builds before 2026-12-08 (CoAP `/m/...`, TCP port 1234). After a change of `proto/benchmark.proto`, regenerate the
+tries up to three times, and the collector saves a repeated upload only once. Firmware of builds before 2026-12-08
+(binary upload) needs the metrics-collector of that time. After a change of `proto/benchmark.proto`, regenerate the
 code of both sides with `scripts/gen_proto.sh` (the generated files are committed).
 
 To run several builds one after the other, use `scripts/run_benchmarks.py` on the server. Per build, it:

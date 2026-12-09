@@ -1,9 +1,6 @@
 package records
 
-import (
-	"fmt"
-	"math"
-)
+import "math"
 
 // Names of the entries of the arrays of Runtime, in the order of the firmware.
 var (
@@ -25,16 +22,14 @@ var (
 		"processing_error"}
 )
 
-// RuntimeVersion is the version of the runtime record that this collector decodes.
-const RuntimeVersion = 1
+// runtimeVersion is the first column of <id>-runtime.csv (the layout of the record, 1 since the first one).
+const runtimeVersion = "1"
 
-// Runtime is the runtime record of a federate (lfbench.Runtime; 264 bytes in the legacy upload): the counts of the
+// Runtime is the runtime record of a federate (lfbench.Runtime): the counts of the
 // reactor-uc RuntimeEvents (dropped messages and events, startup milestones), the raw platform time of the startup
 // milestones, the CPU cycles per thread group between startup and shutdown, the stack high-water mark per thread
 // group, the totals of all CoAP channels and Zephyr's network statistics.
 type Runtime struct {
-	Version    uint32
-	NumEvents  uint32
 	Events     [len(runtimeEventNames)]uint32
 	Milestones [len(runtimeMilestoneNames)]int64 // math.MinInt64 (NEVER) if not reached
 	CyclesAll  uint64                            // CPU cycles between startup and shutdown (idle included)
@@ -44,24 +39,9 @@ type Runtime struct {
 	Net        [len(runtimeNetNames)]uint32
 }
 
-// DecodeRuntime decodes a runtime record, nil if the node did not send one.
-func DecodeRuntime(raw []byte) (*Runtime, error) {
-	r, err := DecodeRecord[Runtime](raw, "runtime record")
-	if r == nil || err != nil {
-		return nil, err
-	}
-	if r.Version != RuntimeVersion {
-		return nil, fmt.Errorf("runtime record version %d, expected %d", r.Version, RuntimeVersion)
-	}
-	if r.NumEvents != uint32(len(r.Events)) {
-		return nil, fmt.Errorf("runtime record has %d event kinds, expected %d", r.NumEvents, len(r.Events))
-	}
-	return r, nil
-}
-
 // Table is <id>-runtime.csv: one row, the milestone columns are empty if the milestone was not reached.
 func (r *Runtime) Table() Table {
-	t := Table{Suffix: "runtime", Header: []string{"version"}, Rows: [][]string{{utoa(r.Version)}}}
+	t := Table{Suffix: "runtime", Header: []string{"version"}, Rows: [][]string{{runtimeVersion}}}
 	add := func(column, value string) {
 		t.Header = append(t.Header, column)
 		t.Rows[0] = append(t.Rows[0], value)
