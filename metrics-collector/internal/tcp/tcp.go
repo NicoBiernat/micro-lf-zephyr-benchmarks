@@ -1,26 +1,33 @@
-// Package tcp receives uploads via TCP (port 1234). A node uploads everything in one connection and closes it:
+// Package tcp receives uploads via TCP (port 1235). A node sends its encoded upload (package upload) in one
+// connection, delimited by its length:
 //
-//	<build id: uint32> <count: uint32> <logical: count x int64> <physical> <latency>
-//	<tardy count: uint32> <stored: uint32> <tardiness: stored x int64>
-//	<clock-sync rounds: uint32> <stored: uint32> <stored x records.ClockSyncRound>
-//	[<startup record>] [<shutdown record>]  (told apart by the number of remaining bytes)
-//	[<runtime record> <its length: uint32> <RuntimeMagic: uint32>]  (a footer, so uploads without it parse)
+//	<length: varint> <upload: length bytes>
+//
+// The collector answers with one status byte (StatusOK, StatusRejected or StatusBad) and closes the connection. The
+// legacy upload (builds before 2026-12-08) has its own port, see legacy.go.
 package tcp
 
 import (
+	"bufio"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"io"
 	"net"
 	"time"
 
 	"metrics-collector/internal/collector"
-	"metrics-collector/internal/records"
-	"metrics-collector/internal/upload"
 )
 
-// RuntimeMagic ("RNT1") ends an upload with a runtime record.
-const RuntimeMagic = 0x31544e52
+// Status bytes of the answer.
+const (
+	StatusOK       = 0 // saved (or saved already)
+	StatusRejected = 1 // firmware of another build
+	StatusBad      = 2 // not a valid upload
+)
+
+// maxUploadSize is the largest upload that is accepted.
+const maxUploadSize = 1 << 20
 
 // idleTimeout ends an upload that made no progress for this long. It restarts with every received chunk, so a slow
 // upload (e.g. a device whose network buffers are still held by closing federate connections) is not cut off,
@@ -46,115 +53,46 @@ func handle(conn net.Conn, c *collector.Collector) {
 		fmt.Println("non-IPv4 client")
 		return
 	}
-	fmt.Printf("Node %d: connected via TCP\n", id)
-
-	data, err := read(conn)
-	if err != nil {
-		fmt.Printf("Node %d: %v after %d bytes\n", id, err, len(data))
-		return
-	}
-	buildID, results, err := Parse(data)
+	data, err := readUpload(conn)
 	if err != nil {
 		fmt.Printf("Node %d: %v\n", id, err)
-		return
+		return // no answer: the node tries again
 	}
-	c.Accept(id, int64(buildID), results) // reports a rejected upload itself
-}
-
-// read reads until the device closes the connection. On error, it returns the bytes received so far.
-func read(conn net.Conn) ([]byte, error) {
-	var data []byte
-	buf := make([]byte, 4096)
-	for {
-		conn.SetReadDeadline(time.Now().Add(idleTimeout))
-		n, err := conn.Read(buf)
-		data = append(data, buf[:n]...)
-		if err == io.EOF {
-			return data, nil
-		}
-		if err != nil {
-			return data, err
-		}
+	fmt.Printf("Node %d: received %d bytes via TCP\n", id, len(data))
+	status := byte(StatusOK)
+	switch err := c.Receive(id, data); {
+	case errors.Is(err, collector.ErrRejected):
+		status = StatusRejected
+	case err != nil:
+		status = StatusBad
+	}
+	conn.SetWriteDeadline(time.Now().Add(idleTimeout))
+	if _, err := conn.Write([]byte{status}); err != nil {
+		fmt.Printf("Node %d: %v\n", id, err)
 	}
 }
 
-// Parse parses an upload into the build id of the firmware and the results.
-func Parse(data []byte) (uint32, *records.Results, error) {
-	data, runtime := splitRuntimeRecord(data)
-	r := &reader{data: data}
-	u := upload.New()
-	u.Runtime = runtime
-	buildID := r.uint32("the build id")
-	count := int(r.uint32("the measurement count"))
-	for _, f := range []int{upload.FieldLogical, upload.FieldPhysical, upload.FieldLatency} {
-		u.Fields[f] = r.bytes(count*8, fmt.Sprintf("%d measurements", count))
-	}
-	u.TardyCount = int64(r.uint32("the tardy count"))
-	stored := int(r.uint32("the number of tardiness values"))
-	u.Fields[upload.FieldTardiness] = r.bytes(stored*8, fmt.Sprintf("%d tardiness values", stored))
-	u.ClockSyncCount = int64(r.uint32("the clock-sync count"))
-	stored = int(r.uint32("the number of clock-sync records"))
-	u.Fields[upload.FieldClockSync] = r.bytes(stored*binary.Size(records.ClockSyncRound{}),
-		fmt.Sprintf("%d clock-sync records", stored))
-	if r.err != nil {
-		return 0, nil, r.err
-	}
+// deadlineReader sets the idle timeout before every read.
+type deadlineReader struct{ conn net.Conn }
 
-	// The startup and shutdown records are optional and of different sizes, so the remaining bytes tell them apart.
-	rest := data[r.pos:]
-	startup, shutdown := binary.Size(records.Startup{}), binary.Size(records.Shutdown{})
-	switch len(rest) {
-	case 0:
-	case startup:
-		u.Startup = rest
-	case shutdown:
-		u.Shutdown = rest
-	case startup + shutdown:
-		u.Startup, u.Shutdown = rest[:startup], rest[startup:]
-	default:
-		return 0, nil, fmt.Errorf("received %d bytes after the clock-sync records, expected 0, %d (startup record), "+
-			"%d (shutdown record) or %d (both)", len(rest), startup, shutdown, startup+shutdown)
-	}
-	results, err := u.Decode(count)
-	return buildID, results, err
+func (r deadlineReader) Read(p []byte) (int, error) {
+	r.conn.SetReadDeadline(time.Now().Add(idleTimeout))
+	return r.conn.Read(p)
 }
 
-// splitRuntimeRecord removes the runtime record and its footer (<length: uint32> <RuntimeMagic: uint32>) from the
-// end of an upload. Without the footer (older firmware), the data is returned unchanged and the record is nil.
-func splitRuntimeRecord(data []byte) ([]byte, []byte) {
-	size := binary.Size(records.Runtime{})
-	n := len(data)
-	if n < size+8 || binary.LittleEndian.Uint32(data[n-4:]) != RuntimeMagic ||
-		binary.LittleEndian.Uint32(data[n-8:n-4]) != uint32(size) {
-		return data, nil
+// readUpload reads the length and then the upload.
+func readUpload(conn net.Conn) ([]byte, error) {
+	r := bufio.NewReader(deadlineReader{conn})
+	size, err := binary.ReadUvarint(r)
+	if err != nil {
+		return nil, fmt.Errorf("reading the length of the upload: %w", err)
 	}
-	start := n - 8 - size
-	return data[:start], data[start : n-8]
-}
-
-// reader reads the parts of an upload one after the other. After the first error (the upload is too short), it
-// returns zero values, so the error is checked once at the end.
-type reader struct {
-	data []byte
-	pos  int
-	err  error
-}
-
-func (r *reader) bytes(n int, what string) []byte {
-	if r.err != nil {
-		return nil
+	if size > maxUploadSize {
+		return nil, fmt.Errorf("upload of %d bytes, at most %d are accepted", size, maxUploadSize)
 	}
-	if len(r.data)-r.pos < n {
-		r.err = fmt.Errorf("received %d bytes, expected at least %d for %s", len(r.data), r.pos+n, what)
-		return nil
+	data := make([]byte, size)
+	if n, err := io.ReadFull(r, data); err != nil {
+		return nil, fmt.Errorf("%w after %d of %d bytes", err, n, size)
 	}
-	r.pos += n
-	return r.data[r.pos-n : r.pos]
-}
-
-func (r *reader) uint32(what string) uint32 {
-	if b := r.bytes(4, what); b != nil {
-		return binary.LittleEndian.Uint32(b)
-	}
-	return 0
+	return data, nil
 }

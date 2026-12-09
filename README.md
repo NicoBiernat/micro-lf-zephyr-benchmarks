@@ -163,6 +163,21 @@ metrics-collector -build builds/Star-n_receivers=118-after=10ms -results results
 The collector writes the results to `<results>/<name>` (`-results`, default `results` relative to the working
 directory).
 
+### Measurement upload
+
+After the run, every federate uploads its results as one protobuf message, `lfbench.Upload` in
+[proto/benchmark.proto](proto/benchmark.proto): the measurements, tardy inputs, clock-sync rounds and the startup,
+shutdown and runtime records. The firmware encodes it with the nanopb of reactor-uc (`src/benchmark.c`) straight
+from its arrays, without a copy in RAM; the metrics-collector decodes it with `google.golang.org/protobuf`
+(`metrics-collector/internal/upload`). The transports only carry the bytes:
+- CoAP (default, `CONFIG_NET_TCP=n`): `POST /upload` to port 5683, in Block1 blocks of 512 bytes (RFC 7959).
+- TCP (`CONFIG_NET_TCP=y`, and the native federates): `<length: varint> <message>` to port 1235.
+
+The collector answers whether it saved the upload (CoAP: 2.04 / 4.03 / 4.00, TCP: one status byte); the firmware
+tries up to three times, and the collector saves a repeated upload only once. It still accepts the binary upload of
+builds before 2026-12-08 (CoAP `/m/...`, TCP port 1234). After a change of `proto/benchmark.proto`, regenerate the
+code of both sides with `scripts/gen_proto.sh` (the generated files are committed).
+
 To run several builds one after the other, use `scripts/run_benchmarks.py` on the server. Per build, it:
 - places the federates on the boards that run linc (pinned ones on their controller, free ones on their preferred
   controller or a spare from the pool `--boards 13-131` without `--exclude 14-16`, the DLAN boards) and writes

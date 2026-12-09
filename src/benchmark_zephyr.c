@@ -149,7 +149,7 @@ void benchmark_platform_runtime_finish(RuntimeRecord *record) {
 #if defined(CONFIG_COAP)
     if (CoapUdpIpChannel_get_total_stats != NULL) {
         CoapUdpIpChannelTotalStats coap;
-        _Static_assert(sizeof(coap) == RUNTIME_RECORD_COAP * sizeof(uint32_t), "update RuntimeRecord.coap");
+        _Static_assert(sizeof(coap) == sizeof(record->coap), "update RuntimeRecord.coap and proto/benchmark.options");
         CoapUdpIpChannel_get_total_stats(&coap);
         memcpy(record->coap, &coap, sizeof(coap));
     }
@@ -170,51 +170,55 @@ void benchmark_platform_runtime_finish(RuntimeRecord *record) {
 #endif
 }
 
-// The measurements are uploaded to the metrics-collector at COLLECTOR_IP after the benchmark: via TCP if TCP
-// is enabled in the network stack (CONFIG_NET_TCP), otherwise via CoAP (CONFIG_COAP). This does not
-// depend on the network channel used by the federates. Only one transport is used, so the measurements are
-// never sent twice. Only the valid measurements are sent, as raw little-endian int64 values. The node id is
-// the last byte of the source IP address. Without TCP and CoAP, the measurements are only printed to the log.
+// Upload transports. The encoded upload (BenchmarkPayload, see benchmark_platform.h) goes to the metrics-collector at
+// COLLECTOR_IP: via TCP if TCP is enabled in the network stack (CONFIG_NET_TCP), otherwise via CoAP (CONFIG_COAP).
+// This does not depend on the network channel used by the federates. Only one transport is used, so the
+// measurements are never sent twice. The node id is the last byte of the source IP address. Without TCP and CoAP,
+// the measurements are only printed to the log.
 #define COLLECTOR_IP "192.168.0.1"
 
-#if defined(CONFIG_NET_TCP)
-#define UPLOAD_TRANSPORT "TCP"
-#elif defined(CONFIG_COAP)
-#define UPLOAD_TRANSPORT "CoAP"
-#endif
-
 #if defined(CONFIG_COAP) && !defined(CONFIG_NET_TCP)
-// Confirmable CoAP POST requests, built with Zephyr's CoAP packet API and sent on a plain UDP socket (like the
-// network channel's client; Zephyr's coap_client is not enabled).
-// The upload is stop-and-wait, so it needs only one request buffer on the stack: every chunk is retransmitted
-// with exponential backoff (Zephyr's default CoAP transmission parameters) until the collector acknowledged it.
-//   POST /m/build/<id>              build id (BENCHMARK_BUILD_ID, always sent first)
-//   POST /m/<field>/<byte offset>   payload: the raw bytes of the field
-//   POST /m/startup                 payload: the startup record (STARTUP_RECORD_LEN int64), if recorded
-//   POST /m/shutdown                payload: the shutdown record (SHUTDOWN_RECORD_LEN int64), if recorded
-//   POST /m/tardy/<count>           <count> tardy inputs in total (always sent, also if 0)
-//   POST /m/clocksync/<count>       <count> clock-sync rounds in total (always sent, also if 0)
-//   POST /m/done/<count>            all chunks sent, <count> measurements are valid
-// Fields: 0 = logical, 1 = physical, 2 = latency, 3 = tardiness (min(tardy count, N_TARDY) values, may be empty),
-// 4 = clock-sync records (min(rounds, N_CLOCK_SYNC) ClockSyncRecords, may be empty).
+#define UPLOAD_TRANSPORT "CoAP"
+// One confirmable POST /upload with the payload. A payload larger than one block is sent with a block-wise transfer
+// (RFC 7959, Block1 option, stop-and-wait): every block is a confirmable request, retransmitted with exponential
+// backoff (Zephyr's default CoAP transmission parameters) until it is acknowledged. All blocks carry the same token,
+// the first one the size of the whole payload (Size1). The collector answers each block but the last with 2.31
+// Continue and the last one (or the only request) with its result: 2.04 Changed (accepted), 4.03 Forbidden (firmware
+// of another build) or 4.00 Bad Request. The requests are built with Zephyr's CoAP packet API and sent on a plain
+// UDP socket (like the network channel's client; Zephyr's coap_client is not enabled).
 #define COLLECTOR_PORT 5683
-#define CHUNK_SIZE     256 // whole int64 values per request (independent of the network channel's message size)
-#define SEND_ATTEMPTS  5
-#define UPLOAD_HEADER_SIZE 48 // CoAP header, token and options (longest: "m/clocksync/<count>" or "m/<f>/<offset>")
+#define UPLOAD_PATH "upload"
+#define UPLOAD_BLOCK COAP_BLOCK_512
+#define UPLOAD_BLOCK_BYTES 512
+#define UPLOAD_HEADER_SIZE 40 // CoAP header, token and options (Uri-Path, Content-Format, Block1, Size1)
 #define UPLOAD_SEPARATE_RESPONSE_TIMEOUT_MS 1000 // if the collector sends an empty ACK and the response later
 
-static int upload_sock = -1;
+// State of one transfer. The payload is copied straight into the request of the current block (no extra buffer).
+typedef struct {
+    int sock;
+    struct sockaddr_in collector;
+    uint8_t token[COAP_TOKEN_MAX_LEN]; // the same for all blocks of the transfer
+    struct coap_block_context block;   // position of the current block in the payload
+    bool blockwise;                    // the payload needs more than one block
+    uint8_t buf[UPLOAD_HEADER_SIZE + UPLOAD_BLOCK_BYTES];
+    struct coap_packet req; // request of the current block
+    uint16_t id;            // its message id
+    bool started;           // req holds the header and options of the current block
+    size_t len;             // payload bytes in req
+    bool done;              // the last block (or the only request) was answered
+    int result; // response code of the last answered request, or a negative errno
+} CoapUpload;
 
 /** Wait up to @p timeout_ms for a datagram on the upload socket and parse it. Returns false on timeout. */
-static bool upload_receive(struct coap_packet *rsp, uint8_t *buf, size_t buf_size, int64_t timeout_ms) {
+static bool upload_receive(int sock, struct coap_packet *rsp, uint8_t *buf, size_t buf_size, int64_t timeout_ms) {
     int64_t deadline = k_uptime_get() + timeout_ms;
     int64_t remaining;
     while ((remaining = deadline - k_uptime_get()) > 0) {
-        struct zsock_pollfd pfd = {.fd = upload_sock, .events = ZSOCK_POLLIN};
+        struct zsock_pollfd pfd = {.fd = sock, .events = ZSOCK_POLLIN};
         if (zsock_poll(&pfd, 1, (int)remaining) <= 0) {
             return false;
         }
-        int n = zsock_recv(upload_sock, buf, buf_size, 0);
+        int n = zsock_recv(sock, buf, buf_size, 0);
         if (n > 0 && coap_packet_parse(rsp, buf, (uint16_t)n, NULL, 0) == 0) {
             return true;
         }
@@ -227,43 +231,22 @@ static bool upload_token_matches(const struct coap_packet *rsp, const uint8_t *t
     return coap_header_get_token(rsp, rsp_token) == tkl && memcmp(rsp_token, token, tkl) == 0;
 }
 
-/** Send one confirmable POST and wait for the response. Returns the CoAP response code or a negative errno. */
-static int upload_request(const struct sockaddr *collector, const char *path, const uint8_t *data, size_t len) {
-    uint8_t buf[UPLOAD_HEADER_SIZE + CHUNK_SIZE];
-    uint8_t token[COAP_TOKEN_MAX_LEN];
-    memcpy(token, coap_next_token(), sizeof(token));
-    uint16_t id = coap_next_id();
-
-    struct coap_packet req;
-    int ret = coap_packet_init(&req, buf, sizeof(buf), COAP_VERSION_1, COAP_TYPE_CON, sizeof(token), token,
-                               COAP_METHOD_POST, id);
-    if (ret == 0) {
-        ret = coap_packet_set_path(&req, path); // one Uri-Path option per segment
-    }
-    if (ret == 0 && len > 0) {
-        ret = coap_append_option_int(&req, COAP_OPTION_CONTENT_FORMAT, COAP_CONTENT_FORMAT_APP_OCTET_STREAM);
-        if (ret == 0) {
-            ret = coap_packet_append_payload_marker(&req);
-        }
-        if (ret == 0) {
-            ret = coap_packet_append_payload(&req, data, len);
-        }
-    }
-    if (ret < 0) {
-        return ret;
-    }
-
+/** Send a confirmable request (message id @p id) and wait for its response. Returns the CoAP response code or a
+ * negative errno. */
+static int upload_exchange(CoapUpload *u, const struct coap_packet *req, uint16_t id) {
+    const struct sockaddr *collector = (const struct sockaddr *)&u->collector;
     uint8_t rx[64];
     struct coap_packet rsp;
     struct coap_transmission_parameters params = coap_get_transmission_parameters();
     uint32_t timeout_ms = params.ack_timeout;
     for (int tx = 0; tx <= params.max_retransmission; tx++) {
-        if (zsock_sendto(upload_sock, req.data, req.offset, 0, collector, sizeof(struct sockaddr_in)) < 0) {
+        if (zsock_sendto(u->sock, req->data, req->offset, 0, collector, sizeof(u->collector)) < 0) {
             return -errno;
         }
         int64_t deadline = k_uptime_get() + timeout_ms;
         int64_t remaining;
-        while ((remaining = deadline - k_uptime_get()) > 0 && upload_receive(&rsp, rx, sizeof(rx), remaining)) {
+        while ((remaining = deadline - k_uptime_get()) > 0 &&
+               upload_receive(u->sock, &rsp, rx, sizeof(rx), remaining)) {
             // Only the ACK of this request counts (late ACKs of earlier retransmissions are ignored).
             if (coap_header_get_type(&rsp) != COAP_TYPE_ACK || coap_header_get_id(&rsp) != id) {
                 continue;
@@ -275,15 +258,16 @@ static int upload_request(const struct sockaddr *collector, const char *path, co
             // Empty ACK: the response follows separately (with our token) and must be acknowledged if confirmable.
             int64_t separate_deadline = k_uptime_get() + UPLOAD_SEPARATE_RESPONSE_TIMEOUT_MS;
             while ((remaining = separate_deadline - k_uptime_get()) > 0 &&
-                   upload_receive(&rsp, rx, sizeof(rx), remaining)) {
-                if (!upload_token_matches(&rsp, token, sizeof(token)) || coap_header_get_code(&rsp) == COAP_CODE_EMPTY) {
+                   upload_receive(u->sock, &rsp, rx, sizeof(rx), remaining)) {
+                if (!upload_token_matches(&rsp, u->token, sizeof(u->token)) ||
+                    coap_header_get_code(&rsp) == COAP_CODE_EMPTY) {
                     continue;
                 }
                 if (coap_header_get_type(&rsp) == COAP_TYPE_CON) {
                     uint8_t ack_buf[COAP_TOKEN_MAX_LEN + 4];
                     struct coap_packet ack;
                     if (coap_ack_init(&ack, &rsp, ack_buf, sizeof(ack_buf), COAP_CODE_EMPTY) == 0) {
-                        (void)zsock_sendto(upload_sock, ack.data, ack.offset, 0, collector, sizeof(struct sockaddr_in));
+                        (void)zsock_sendto(u->sock, ack.data, ack.offset, 0, collector, sizeof(u->collector));
                     }
                 }
                 return coap_header_get_code(&rsp);
@@ -295,75 +279,107 @@ static int upload_request(const struct sockaddr *collector, const char *path, co
     return -ETIMEDOUT;
 }
 
-static bool send_chunk(const struct sockaddr *collector, const char *path, const uint8_t *data, size_t len) {
-    for (int attempt = 1; attempt <= SEND_ATTEMPTS; attempt++) {
-        int ret = upload_request(collector, path, data, len);
-        if (ret == COAP_RESPONSE_CODE_CHANGED) {
-            return true;
-        }
-        printf("Uploading %s failed (%d), attempt %d/%d\n", path, ret, attempt, SEND_ATTEMPTS);
+/** Starts the request of the current block: header and options (Block1 with the block number and "more" unless it is
+ * the last block, Size1 with the first block). */
+static int upload_begin_block(CoapUpload *u) {
+    u->id = coap_next_id();
+    u->len = 0;
+    int ret = coap_packet_init(&u->req, u->buf, sizeof(u->buf), COAP_VERSION_1, COAP_TYPE_CON, sizeof(u->token),
+                               u->token, COAP_METHOD_POST, u->id);
+    if (ret == 0) {
+        ret = coap_packet_set_path(&u->req, UPLOAD_PATH);
     }
-    return false;
+    if (ret == 0) {
+        ret = coap_append_option_int(&u->req, COAP_OPTION_CONTENT_FORMAT, COAP_CONTENT_FORMAT_APP_OCTET_STREAM);
+    }
+    if (ret == 0 && u->blockwise) {
+        ret = coap_append_block1_option(&u->req, &u->block);
+        if (ret == 0 && u->block.current == 0) {
+            ret = coap_append_size1_option(&u->req, &u->block);
+        }
+    }
+    u->started = ret == 0;
+    return ret;
 }
 
-static bool send_field(const struct sockaddr *collector, int field, const void *values, size_t len) {
-    char path[32];
-    const uint8_t *bytes = (const uint8_t *)values;
-    for (size_t offset = 0; offset < len; offset += CHUNK_SIZE) {
-        size_t chunk = len - offset < CHUNK_SIZE ? len - offset : CHUNK_SIZE;
-        snprintf(path, sizeof(path), "m/%d/%u", field, (unsigned)offset);
-        if (!send_chunk(collector, path, bytes + offset, chunk)) {
+/** Sends the request of the current block and waits for the answer. Returns false if the transfer cannot continue. */
+static bool upload_finish_block(CoapUpload *u) {
+    bool last = !u->blockwise || u->block.current + u->len >= u->block.total_size;
+    u->result = upload_exchange(u, &u->req, u->id);
+    u->started = false;
+    if (last) {
+        u->done = true;
+        return u->result == COAP_RESPONSE_CODE_CHANGED;
+    }
+    if (u->result != COAP_RESPONSE_CODE_CONTINUE) {
+        printf("Upload block %u: response %d\n", (unsigned)(u->block.current / UPLOAD_BLOCK_BYTES), u->result);
+        return false;
+    }
+    u->block.current += u->len;
+    return true;
+}
+
+/** BenchmarkWriteFn: appends the bytes to the request of the current block and sends every full block. */
+static bool upload_write(void *ctx, const uint8_t *data, size_t len) {
+    CoapUpload *u = (CoapUpload *)ctx;
+    while (len > 0) {
+        if (!u->started && (u->result = upload_begin_block(u)) < 0) {
+            return false;
+        }
+        size_t n = UPLOAD_BLOCK_BYTES - u->len < len ? UPLOAD_BLOCK_BYTES - u->len : len;
+        if ((u->len == 0 && (u->result = coap_packet_append_payload_marker(&u->req)) < 0) ||
+            (u->result = coap_packet_append_payload(&u->req, data, n)) < 0) {
+            return false;
+        }
+        u->len += n;
+        data += n;
+        len -= n;
+        if (u->len == UPLOAD_BLOCK_BYTES && u->blockwise && !upload_finish_block(u)) {
             return false;
         }
     }
     return true;
 }
 
-
-static bool upload_measurements(const struct sockaddr *collector, const BenchmarkUpload *u) {
-    upload_sock = zsock_socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
-    if (upload_sock < 0) {
+static BenchmarkUploadResult upload_payload(const BenchmarkPayload *payload, const struct sockaddr_in *collector) {
+    CoapUpload u = {.collector = *collector};
+    memcpy(u.token, coap_next_token(), sizeof(u.token));
+    u.blockwise = payload->size > UPLOAD_BLOCK_BYTES;
+    coap_block_transfer_init(&u.block, UPLOAD_BLOCK, payload->size);
+    u.sock = zsock_socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+    if (u.sock < 0) {
         printf("Failed to create upload socket: %d\n", errno);
-        return false;
+        return BENCHMARK_UPLOAD_FAILED;
     }
-
-    const size_t len = u->count * sizeof(instant_t); // only the valid measurements
-    char build_path[32];
-    char path[32];
-    char tardy_path[32];
-    char clock_sync_path[32];
-    snprintf(build_path, sizeof(build_path), "m/build/%u", (unsigned)u->build_id);
-    snprintf(path, sizeof(path), "m/done/%u", (unsigned)u->count);
-    snprintf(tardy_path, sizeof(tardy_path), "m/tardy/%u", (unsigned)u->tardy_total);
-    snprintf(clock_sync_path, sizeof(clock_sync_path), "m/clocksync/%u", (unsigned)u->clock_sync_total);
-    bool ok = send_chunk(collector, build_path, NULL, 0) && send_field(collector, 0, u->logical, len) &&
-              send_field(collector, 1, u->physical, len) && send_field(collector, 2, u->latencies, len) &&
-              send_field(collector, 3, u->tardiness, u->tardy_stored * sizeof(interval_t)) &&
-              send_chunk(collector, tardy_path, NULL, 0) &&
-              send_field(collector, 4, u->clock_sync, u->clock_sync_stored * sizeof(ClockSyncRecord)) &&
-              send_chunk(collector, clock_sync_path, NULL, 0) &&
-              (u->startup == NULL || send_chunk(collector, "m/startup", (const uint8_t *)u->startup,
-                                                STARTUP_RECORD_LEN * sizeof(instant_t))) &&
-              (u->shutdown == NULL || send_chunk(collector, "m/shutdown", (const uint8_t *)u->shutdown,
-                                                 SHUTDOWN_RECORD_LEN * sizeof(instant_t))) &&
-              send_chunk(collector, "m/runtime", (const uint8_t *)u->runtime, sizeof(RuntimeRecord)) &&
-              send_chunk(collector, path, NULL, 0);
-    zsock_close(upload_sock);
-    return ok;
+    bool ok = benchmark_payload_write(payload, upload_write, &u);
+    if (ok && !u.done) {
+        // The rest after the last full block, or the whole payload if it fits into one request (or is empty).
+        ok = (u.started || (u.result = upload_begin_block(&u)) == 0) && upload_finish_block(&u);
+    }
+    zsock_close(u.sock);
+    if (ok) {
+        return BENCHMARK_UPLOAD_OK;
+    }
+    printf("Upload via CoAP failed (%d)\n", u.result);
+    return u.result == COAP_RESPONSE_CODE_FORBIDDEN ? BENCHMARK_UPLOAD_REJECTED : BENCHMARK_UPLOAD_FAILED;
 }
 
 #elif defined(CONFIG_NET_TCP)
-// One TCP connection with the byte stream of benchmark_tcp_segments (see benchmark_platform.h).
-#define COLLECTOR_PORT 1234
+#define UPLOAD_TRANSPORT "TCP"
+// One TCP connection per upload: <length of the payload: varint> <payload>. The collector answers with one status
+// byte (0 accepted, 1 rejected: firmware of another build, 2 bad upload) and closes the connection.
+#define COLLECTOR_PORT 1235
+#define UPLOAD_STATUS_TIMEOUT_MS 10000
 
 // Bytes of the upload sent so far, and whether a stall (no free network buffer) was already reported.
 static size_t upload_sent;
 static bool upload_stall_reported;
 
-static bool send_all(int sock, const void *buf, size_t len) {
-    const uint8_t *ptr = (const uint8_t *)buf;
+/** BenchmarkWriteFn: sends all bytes on the socket (ctx). */
+static bool send_all(void *ctx, const uint8_t *data, size_t len) {
+    int sock = *(int *)ctx;
     while (len > 0) {
-        ssize_t sent = zsock_send(sock, ptr, len, 0);
+        ssize_t sent = zsock_send(sock, data, len, 0);
         if (sent < 0) {
             if (errno == EINTR) {
                 continue; // interrupted, retry immediately
@@ -383,54 +399,59 @@ static bool send_all(int sock, const void *buf, size_t len) {
         if (sent == 0) {
             return false; // peer closed the connection
         }
-        ptr += sent;
+        data += sent;
         len -= sent;
         upload_sent += sent;
     }
     return true;
 }
 
-static bool upload_measurements(const struct sockaddr *collector, const BenchmarkUpload *u) {
+static BenchmarkUploadResult upload_payload(const BenchmarkPayload *payload, const struct sockaddr_in *collector) {
     int sock = zsock_socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
     if (sock < 0) {
         printf("Failed to create socket: %d\n", errno);
-        return false;
+        return BENCHMARK_UPLOAD_FAILED;
     }
     int retries = 5;
-    while (zsock_connect(sock, collector, sizeof(struct sockaddr_in)) < 0) {
+    while (zsock_connect(sock, (const struct sockaddr *)collector, sizeof(*collector)) < 0) {
         printf("Connect failed: %d\n", errno);
         if (--retries == 0) {
             zsock_close(sock);
-            return false;
+            return BENCHMARK_UPLOAD_FAILED;
         }
         k_msleep(1000);
     }
-
-    BenchmarkSegment seg[BENCHMARK_TCP_SEGMENTS];
-    size_t n = benchmark_tcp_segments(u, seg);
-    bool ok = n > 0;
-    for (size_t i = 0; ok && i < n; i++) {
-        ok = send_all(sock, seg[i].data, seg[i].len);
+    upload_sent = 0;
+    uint8_t prefix[10];
+    size_t prefix_len = benchmark_varint(payload->size, prefix);
+    bool ok = send_all(&sock, prefix, prefix_len) && benchmark_payload_write(payload, send_all, &sock);
+    uint8_t status = 0xff;
+    if (ok) {
+        struct zsock_pollfd pfd = {.fd = sock, .events = ZSOCK_POLLIN};
+        ok = zsock_poll(&pfd, 1, UPLOAD_STATUS_TIMEOUT_MS) > 0 && zsock_recv(sock, &status, 1, 0) == 1;
+        if (!ok) {
+            printf("No answer from the collector after the upload\n");
+        }
     }
-    zsock_shutdown(sock, ZSOCK_SHUT_RDWR);
     zsock_close(sock);
-    return ok;
+    if (!ok) {
+        return BENCHMARK_UPLOAD_FAILED;
+    }
+    return status == 0 ? BENCHMARK_UPLOAD_OK : status == 1 ? BENCHMARK_UPLOAD_REJECTED : BENCHMARK_UPLOAD_FAILED;
 }
 #endif
 
-bool benchmark_platform_upload(const BenchmarkUpload *upload, bool *attempted) {
+BenchmarkUploadResult benchmark_platform_upload(const BenchmarkPayload *payload) {
 #if defined(UPLOAD_TRANSPORT)
     struct sockaddr_in collector = {0};
     collector.sin_family = AF_INET;
     collector.sin_port = htons(COLLECTOR_PORT);
     zsock_inet_pton(AF_INET, COLLECTOR_IP, &collector.sin_addr);
-    printf("Uploading %u measurements (build id %u) to %s:%d via %s\n", (unsigned)upload->count,
-           (unsigned)upload->build_id, COLLECTOR_IP, COLLECTOR_PORT, UPLOAD_TRANSPORT);
-    *attempted = true;
-    return upload_measurements((struct sockaddr *)&collector, upload);
+    printf("Uploading %u bytes to %s:%d via %s\n", (unsigned)payload->size, COLLECTOR_IP, COLLECTOR_PORT,
+           UPLOAD_TRANSPORT);
+    return upload_payload(payload, &collector);
 #else
-    (void)upload;
-    *attempted = false;
-    return false;
+    (void)payload;
+    return BENCHMARK_UPLOAD_NO_TRANSPORT;
 #endif
 }

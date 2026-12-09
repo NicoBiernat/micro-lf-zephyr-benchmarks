@@ -2,9 +2,10 @@ package records
 
 import "strconv"
 
-// ClockSyncRound is one clock-sync round of a federate as recorded by lf_clock_sync_round_observed in lf_main.c
-// (ClockSyncRecord, 40 bytes). Times are in nanoseconds, the correction in ppb. A federate stores a limited number
-// of rounds: the first and the most recent ones if it ran more (gaps are visible in the sequence numbers).
+// ClockSyncRound is one clock-sync round of a federate as recorded by lf_clock_sync_round_observed in benchmark.c
+// (lfbench.ClockSyncRound; 40 bytes in the legacy upload). Times are in nanoseconds, the correction in ppb. A
+// federate stores a limited number of rounds: the first and the most recent ones if it ran more (gaps are visible in
+// the sequence numbers).
 type ClockSyncRound struct {
 	HWTime      int64 // raw platform time at the end of the round (monotonic, never stepped)
 	SyncedTime  int64 // synchronized physical time at the end of the round (after the correction)

@@ -9,7 +9,7 @@
 #include <stdint.h>
 #include "benchmark.h"
 
-// One clock-sync round, little-endian (40 bytes), must match clockSyncRecordBytes in metrics-collector/main.go.
+// One clock-sync round, as recorded (encoded as lfbench.ClockSyncRound, see proto/benchmark.proto).
 typedef struct {
     int64_t hw_time;      // raw platform time when the round finished (monotonic, never stepped)
     int64_t synced_time;  // clock-synchronized physical time when the round finished (after the correction)
@@ -21,11 +21,9 @@ typedef struct {
     uint8_t priority;     // hops to the grandmaster (255 if unknown)
     int16_t master_index; // neighbor index of the master
 } ClockSyncRecord;
-_Static_assert(sizeof(ClockSyncRecord) == 40, "ClockSyncRecord must be 40 bytes (see metrics-collector)");
 
-// Runtime summary, see benchmark.c. Layout must match the metrics-collector (runtime.go).
-#define RUNTIME_RECORD_VERSION 1
-#define RUNTIME_RECORD_MAGIC 0x31544e52u // "RNT1" little-endian, ends the TCP upload if the runtime record is sent
+// Runtime summary, see benchmark.c (encoded as lfbench.Runtime). The array sizes are the max_count of
+// proto/benchmark.options.
 #define RUNTIME_RECORD_EVENTS 12
 #define RUNTIME_RECORD_MILESTONES 3
 #define RUNTIME_RECORD_COAP 10
@@ -47,8 +45,6 @@ enum {
 };
 
 typedef struct {
-    uint32_t version;                                  // RUNTIME_RECORD_VERSION
-    uint32_t num_events;                               // RUNTIME_RECORD_EVENTS
     uint32_t events[RUNTIME_RECORD_EVENTS];            // count per RuntimeEvent
     int64_t milestone_hw[RUNTIME_RECORD_MILESTONES];   // connected, handshake completed, start time negotiated
     uint64_t cycles_all;                               // CPU cycles from startup to shutdown, idle included
@@ -57,48 +53,42 @@ typedef struct {
     uint32_t coap[RUNTIME_RECORD_COAP];                // CoapUdpIpChannelTotalStats, in the order of the struct
     uint32_t net[RUNTIME_RECORD_NET];                  // ipv4 recv/drop, udp recv/drop, tcp recv/drop, processing_error
 } RuntimeRecord;
-_Static_assert(sizeof(RuntimeRecord) == 264, "RuntimeRecord must be 264 bytes (see metrics-collector)");
 
 #define STARTUP_RECORD_LEN 4
 #define SHUTDOWN_RECORD_LEN 7
 
-// Everything that is uploaded after the run, as data. Each transport serializes it in its own format (CoAP: one
-// resource per field, see benchmark_zephyr.c; TCP: benchmark_tcp_segments).
-typedef struct {
-    uint32_t build_id;               // BENCHMARK_BUILD_ID
-    uint32_t count;                  // valid measurements
-    const instant_t *logical;        // count values each
-    const instant_t *physical;
-    const interval_t *latencies;
-    uint32_t tardy_total;            // all tardy inputs
-    uint32_t tardy_stored;           // stored tardiness values (at most N_TARDY)
-    const interval_t *tardiness;
-    uint32_t clock_sync_total;       // all clock-sync rounds
-    uint32_t clock_sync_stored;      // stored records (at most N_CLOCK_SYNC), in chronological order
-    const ClockSyncRecord *clock_sync;
-    const instant_t *startup;        // STARTUP_RECORD_LEN values, NULL if not recorded
-    const instant_t *shutdown;       // SHUTDOWN_RECORD_LEN values, NULL if not recorded
-    const RuntimeRecord *runtime;
-} BenchmarkUpload;
+// ---- the upload: an encoded byte stream ----
+// benchmark.c encodes everything that is uploaded after the run as one lfbench.Upload message
+// (proto/benchmark.proto). The transports of the platform part only move these bytes to the metrics-collector and
+// report whether it accepted them; they know nothing about the encoding.
 
-// The TCP upload as a list of byte ranges, in this order (the metrics-collector parses it):
-//   <build id: uint32> <count: uint32> <logical: count x int64> <physical: count x int64> <latency: count x int64>
-//   <tardy count: uint32> <stored: uint32> <tardiness: stored x int64>
-//   <clock-sync rounds: uint32> <stored: uint32> <records: stored x ClockSyncRecord>
-//   [<startup record: STARTUP_RECORD_LEN x int64>] (only if recorded)
-//   [<shutdown record: SHUTDOWN_RECORD_LEN x int64>] (only if recorded)
-//   <runtime record: 264 bytes> <its length: uint32> <RUNTIME_RECORD_MAGIC: uint32>
-// The collector strips the runtime record (recognized by the magic number) first and then tells the optional records
-// apart by the number of remaining bytes (32, 56 or 88). All values are little-endian (both platforms are).
-typedef struct {
-    const void *data;
-    size_t len;
-} BenchmarkSegment;
-#define BENCHMARK_TCP_SEGMENTS 16
+/** Receives the next `len` bytes of the payload. Returns false to abort (e.g. the connection failed). */
+typedef bool (*BenchmarkWriteFn)(void *ctx, const uint8_t *data, size_t len);
 
-/** Fills `seg` with the TCP upload of `upload` and returns the number of segments (at most BENCHMARK_TCP_SEGMENTS).
- * The header words live in `upload`-independent static storage until the next call. */
-size_t benchmark_tcp_segments(const BenchmarkUpload *upload, BenchmarkSegment seg[BENCHMARK_TCP_SEGMENTS]);
+/** The encoded upload. It is not stored in RAM, but produced on demand (from the measurement arrays) as often as a
+ * transport needs it: benchmark_payload_write calls `write` with consecutive parts of all `size` bytes, in chunks of
+ * at most BENCHMARK_PAYLOAD_CHUNK bytes. It produces the same bytes every time. */
+typedef struct {
+    size_t size;
+    bool (*produce)(const void *source, BenchmarkWriteFn write, void *ctx);
+    const void *source;
+} BenchmarkPayload;
+#define BENCHMARK_PAYLOAD_CHUNK 128
+
+static inline bool benchmark_payload_write(const BenchmarkPayload *payload, BenchmarkWriteFn write, void *ctx) {
+    return payload->produce(payload->source, write, ctx);
+}
+
+/** Writes `value` as a protobuf varint (LEB128) to `out`, returns the number of bytes (at most 10). For the length
+ * prefix of stream transports (TCP), which delimit the payload themselves. */
+size_t benchmark_varint(uint64_t value, uint8_t out[10]);
+
+typedef enum {
+    BENCHMARK_UPLOAD_OK,           // the collector accepted the upload
+    BENCHMARK_UPLOAD_FAILED,       // the transfer failed (worth another attempt)
+    BENCHMARK_UPLOAD_REJECTED,     // the collector rejected the upload (e.g. firmware of another build): final
+    BENCHMARK_UPLOAD_NO_TRANSPORT, // the platform has no upload transport (the measurements are printed instead)
+} BenchmarkUploadResult;
 
 // ---- provided by the platform part ----
 
@@ -115,8 +105,8 @@ void benchmark_platform_runtime_startup(void);
 bool benchmark_platform_runtime_shutdown(RuntimeRecord *record);
 void benchmark_platform_runtime_finish(RuntimeRecord *record);
 
-/** Uploads to the metrics-collector. Returns false if it failed or if the platform has no upload transport
- * (*attempted is then false, and the caller prints the measurements instead). */
-bool benchmark_platform_upload(const BenchmarkUpload *upload, bool *attempted);
+/** Transfers the payload to the metrics-collector once (benchmark.c retries failed attempts). Prints which
+ * transport it uses. */
+BenchmarkUploadResult benchmark_platform_upload(const BenchmarkPayload *payload);
 
 #endif

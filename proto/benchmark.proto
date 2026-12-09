@@ -1,0 +1,87 @@
+// The results of one federate, uploaded to the metrics-collector after the run (src/benchmark.c encodes it with
+// nanopb, metrics-collector/internal/upload decodes it). The transports only carry the encoded bytes:
+//   TCP (port 1235):  <length: varint> <Upload>, one connection per upload
+//   CoAP (port 5683): POST /upload with the Upload as payload, in Block1 blocks if it is larger than one block
+// After a change, regenerate the code of both sides with scripts/gen_proto.sh.
+//
+// Times are in nanoseconds. Absolute times (synchronized physical and logical times, around 1.8e18 since the
+// epoch) are sfixed64 (8 bytes, a varint would need 9), raw platform times and durations are varints (sint64 where
+// they may be negative). NEVER is INT64_MIN.
+syntax = "proto3";
+
+package lfbench;
+
+option go_package = "metrics-collector/internal/pb";
+
+message Upload {
+  uint32 build_id = 1; // BENCHMARK_BUILD_ID of the firmware (0: built without build_benchmark.sh)
+
+  // The measurements (new_measurement), the same number of values each. The lag is computed by the collector.
+  repeated sfixed64 logical = 2;
+  repeated sfixed64 physical = 3;
+  repeated sint64 latency = 4;
+
+  // Tardy (STP-violating) inputs: all of them are counted, the tardiness of the first N_TARDY is stored.
+  uint32 tardy_total = 5;
+  repeated sint64 tardiness = 6;
+
+  // Clock-sync rounds: all of them are counted, at most N_CLOCK_SYNC are stored (the first and the most recent ones,
+  // in chronological order).
+  uint32 clock_sync_total = 7;
+  repeated ClockSyncRound clock_sync = 8;
+
+  // Absent if the federate did not record them (e.g. it never ran its startup or shutdown reaction).
+  Startup startup = 9;
+  Shutdown shutdown = 10;
+  Runtime runtime = 11;
+}
+
+// One clock-sync round of a federate that synchronizes with a master (lf_clock_sync_round_observed).
+message ClockSyncRound {
+  int64 hw_time = 1;         // raw platform time when the round finished (monotonic, never stepped)
+  sfixed64 synced_time = 2;  // synchronized physical time when the round finished (after the correction)
+  sint64 offset = 3;         // measured offset to the master before the correction (0 if discarded)
+  sint32 rtt = 4;            // round-trip time, saturated to int32 (negative if discarded)
+  sint32 correction = 5;     // servo output in ppb (0 unless the clock was adjusted)
+  uint32 sequence_number = 6;
+  uint32 result = 7;         // ClockSyncRoundResult of reactor-uc: 0 adjusted, 1 stepped, 2 step failed, 3 discarded
+  uint32 priority = 8;       // hops to the grandmaster (255 if unknown)
+  sint32 master_index = 9;   // neighbor index of the master
+}
+
+// Startup of the federate (record_startup).
+message Startup {
+  int64 boot_hw = 1;             // raw platform time at the start of main()
+  int64 startup_hw = 2;          // raw platform time in the startup reaction
+  sfixed64 startup_physical = 3; // synchronized physical time in the startup reaction
+  sfixed64 start_time = 4;       // logical time of the startup reaction (start time of the federation)
+}
+
+// Shutdown of the federate (record_shutdown, record_shutdown_request).
+message Shutdown {
+  int64 shutdown_hw = 1;             // raw platform time in the shutdown reaction
+  sfixed64 shutdown_physical = 2;    // synchronized physical time in the shutdown reaction
+  sfixed64 shutdown_time = 3;        // logical time of the shutdown tag
+  uint32 shutdown_microstep = 4;
+  ShutdownRequest request = 5;       // absent if this federate did not request the shutdown
+}
+
+message ShutdownRequest {
+  sfixed64 physical = 1; // synchronized physical time of the request
+  sfixed64 time = 2;     // logical time of the request
+  uint32 microstep = 3;
+}
+
+// Runtime summary of the federate (RuntimeRecord in benchmark_platform.h). The repeated fields are indexed like the
+// enums of the firmware; the collector names them (metrics-collector/internal/records/runtime.go). On POSIX, the
+// CPU, stack, CoAP and network fields are empty (not available).
+message Runtime {
+  repeated uint32 events = 1;      // count per RuntimeEvent of reactor-uc
+  repeated int64 milestones = 2;   // raw platform time of the startup milestones (connected, handshake completed,
+                                   // start time negotiated), NEVER if not reached
+  uint64 cycles_all = 3;           // CPU cycles from the startup to the shutdown reaction, idle included
+  repeated uint64 cycles = 4;      // CPU cycles per thread group (THREAD_GROUP_*) in that interval
+  repeated uint32 stack_used = 5;  // highest stack use per thread group (bytes)
+  repeated uint32 coap = 6;        // CoapUdpIpChannelTotalStats, in the order of the struct
+  repeated uint32 net = 7;         // ipv4 recv/drop, udp recv/drop, tcp recv/drop, processing_error
+}

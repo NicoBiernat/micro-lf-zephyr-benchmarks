@@ -28,10 +28,10 @@ var (
 // RuntimeVersion is the version of the runtime record that this collector decodes.
 const RuntimeVersion = 1
 
-// Runtime is the runtime record of a federate (RuntimeRecord in benchmark.c, 264 bytes): the counts of the reactor-uc
-// RuntimeEvents (dropped messages and events, startup milestones), the raw platform time of the startup milestones,
-// the CPU cycles per thread group between startup and shutdown, the stack high-water mark per thread group, the
-// totals of all CoAP channels and Zephyr's network statistics.
+// Runtime is the runtime record of a federate (lfbench.Runtime; 264 bytes in the legacy upload): the counts of the
+// reactor-uc RuntimeEvents (dropped messages and events, startup milestones), the raw platform time of the startup
+// milestones, the CPU cycles per thread group between startup and shutdown, the stack high-water mark per thread
+// group, the totals of all CoAP channels and Zephyr's network statistics.
 type Runtime struct {
 	Version    uint32
 	NumEvents  uint32

@@ -7,6 +7,9 @@ import (
 	"encoding/binary"
 	"math"
 
+	"google.golang.org/protobuf/proto"
+
+	"metrics-collector/internal/pb"
 	"metrics-collector/internal/records"
 )
 
@@ -109,3 +112,39 @@ const RuntimeCSV = "version," +
 	"net_udp_recv,net_udp_drop,net_tcp_recv,net_tcp_drop,net_processing_error\n" +
 	"1,0,1,2,3,4,5,6,7,8,9,10,11,1000,,,900,0,10,20,30,40,50,60,70,80," +
 	"0,100,200,300,400,500,600,700,800,20,21,22,23,24,25,26,27,28,29,30,31,32,33,34,35,36\n"
+
+/* Protobuf uploads ----------------------------------------------------------------------------------- */
+
+// Upload is an upload (package upload) with build id buildID, the given measurements (logical, physical, latency
+// per row), 5 clock-sync rounds of which ClockSyncRounds are stored, and the startup, shutdown and runtime records
+// above.
+func Upload(buildID uint32, measurements ...[3]int64) *pb.Upload {
+	u := &pb.Upload{BuildId: buildID, ClockSyncTotal: 5}
+	for _, m := range measurements {
+		u.Logical, u.Physical, u.Latency = append(u.Logical, m[0]), append(u.Physical, m[1]), append(u.Latency, m[2])
+	}
+	for _, r := range ClockSyncRounds {
+		u.ClockSync = append(u.ClockSync, &pb.ClockSyncRound{HwTime: r.HWTime, SyncedTime: r.SyncedTime,
+			Offset: r.Offset, Rtt: r.RTT, Correction: r.Correction, SequenceNumber: r.Seq, Result: uint32(r.Result),
+			Priority: uint32(r.Priority), MasterIndex: int32(r.MasterIndex)})
+	}
+	u.Startup = &pb.Startup{BootHw: Startup.BootHW, StartupHw: Startup.StartupHW,
+		StartupPhysical: Startup.StartupPhysical, StartTime: Startup.StartTime}
+	u.Shutdown = &pb.Shutdown{ShutdownHw: Shutdown.ShutdownHW, ShutdownPhysical: Shutdown.ShutdownPhysical,
+		ShutdownTime: Shutdown.ShutdownTime, ShutdownMicrostep: uint32(Shutdown.ShutdownMicrostep),
+		Request: &pb.ShutdownRequest{Physical: Shutdown.RequestPhysical, Time: Shutdown.RequestTime,
+			Microstep: uint32(Shutdown.RequestMicrostep)}}
+	r := Runtime()
+	u.Runtime = &pb.Runtime{Events: r.Events[:], Milestones: r.Milestones[:], CyclesAll: r.CyclesAll,
+		Cycles: r.Cycles[:], StackUsed: r.StackUsed[:], Coap: r.Coap[:], Net: r.Net[:]}
+	return u
+}
+
+// Marshal encodes an upload like the devices.
+func Marshal(u *pb.Upload) []byte {
+	data, err := proto.Marshal(u)
+	if err != nil {
+		panic(err)
+	}
+	return data
+}

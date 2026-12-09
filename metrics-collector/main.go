@@ -1,10 +1,13 @@
 // Command metrics-collector collects Lingua Franca benchmark measurements from embedded devices, which store the
 // measurements in memory and upload them when the benchmark is done. The node id is the last byte of the source IP.
 //
-// The packages in internal/:
+// A node uploads one encoded message (lfbench.Upload, proto/benchmark.proto of the template); the transports only
+// carry its bytes. The packages in internal/:
 //
-//	coap, tcp   the two transports, both active at the same time: CoAP (UDP port 5683) and TCP (port 1234)
-//	upload      the raw data of an upload, the same for both transports
+//	coap, tcp   the two transports, both active at the same time: CoAP (UDP port 5683, POST /upload, block-wise) and
+//	            TCP (port 1235, length-delimited)
+//	upload      decodes an upload (protobuf, generated code in pb), the same for both transports
+//	legacy      the binary upload of builds before 2026-12-08 (CoAP /m/..., TCP port 1234), still accepted
 //	collector   the uploads of all nodes of the run: build check and saving
 //	records     the records of an upload and their CSV files (<id>.csv, <id>-tardy.csv, <id>-clocksync.csv,
 //	            <id>-startup.csv, <id>-shutdown.csv, <id>-runtime.csv)
@@ -37,7 +40,7 @@ import (
 	"strings"
 	"time"
 
-	goCoap "github.com/plgd-dev/go-coap/v3"
+	coapNet "github.com/plgd-dev/go-coap/v3/net"
 
 	"metrics-collector/internal/coap"
 	"metrics-collector/internal/collector"
@@ -46,8 +49,9 @@ import (
 )
 
 const (
-	coapListenAddr = "192.168.0.1:5683"
-	tcpListenAddr  = "192.168.0.1:1234"
+	coapListenAddr      = "192.168.0.1:5683"
+	tcpListenAddr       = "192.168.0.1:1235"
+	legacyTCPListenAddr = "192.168.0.1:1234"
 )
 
 func main() {
@@ -86,6 +90,14 @@ func main() {
 	if err != nil {
 		log.Fatal(err)
 	}
+	legacyListener, err := net.Listen("tcp4", legacyTCPListenAddr)
+	if err != nil {
+		log.Fatal(err)
+	}
+	udp, err := coapNet.NewListenUDP("udp4", coapListenAddr)
+	if err != nil {
+		log.Fatal(err)
+	}
 	if build != nil || *name != "" || len(p) > 0 {
 		if err := run.WriteInfo(dir, build, *name, started, p); err != nil {
 			log.Fatal(err)
@@ -93,9 +105,10 @@ func main() {
 	}
 	c := collector.New(dir, build)
 	fmt.Println("Writing results to", dir)
-	fmt.Println("Listening for TCP on", tcpListenAddr)
+	fmt.Println("Listening for TCP on", tcpListenAddr, "and", legacyTCPListenAddr, "(legacy)")
 	go tcp.Serve(l, c)
+	go tcp.ServeLegacy(legacyListener, c)
 
 	fmt.Println("Listening for CoAP on", coapListenAddr)
-	log.Fatal(goCoap.ListenAndServe("udp4", coapListenAddr, coap.NewRouter(c)))
+	log.Fatal(coap.NewServer(c).Serve(udp))
 }

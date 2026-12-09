@@ -112,6 +112,8 @@ target_sources(${LF_MAIN_TARGET} PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/lamps.c
 # federates on a Linux host use native/CMakeLists.txt with benchmark_posix.c)
 target_sources(${LF_MAIN_TARGET} PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/benchmark.c)
 target_sources(${LF_MAIN_TARGET} PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/benchmark_zephyr.c)
+# The upload message (proto/benchmark.proto, generated with scripts/gen_proto.sh), encoded with reactor-uc's nanopb
+target_sources(${LF_MAIN_TARGET} PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/benchmark.pb.c)
 # Build id of the configuration (build_benchmark.sh), uploaded with the measurements. Only benchmark.c depends on
 # it, so a new id recompiles only this file.
 if (DEFINED BENCHMARK_BUILD_ID)

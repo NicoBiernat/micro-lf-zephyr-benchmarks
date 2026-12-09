@@ -1,0 +1,15 @@
+# nanopb options of benchmark.proto (see scripts/gen_proto.sh).
+# The large repeated fields are encoded by callbacks straight from the arrays of benchmark.c, so the upload needs no
+# second copy of the measurements in RAM.
+lfbench.Upload.logical      type:FT_CALLBACK
+lfbench.Upload.physical     type:FT_CALLBACK
+lfbench.Upload.latency      type:FT_CALLBACK
+lfbench.Upload.tardiness    type:FT_CALLBACK
+lfbench.Upload.clock_sync   type:FT_CALLBACK
+# The runtime record has fixed sizes (benchmark_platform.h checks them against RUNTIME_RECORD_* and THREAD_GROUPS).
+lfbench.Runtime.events      max_count:12
+lfbench.Runtime.milestones  max_count:3
+lfbench.Runtime.cycles      max_count:9
+lfbench.Runtime.stack_used  max_count:9
+lfbench.Runtime.coap        max_count:10
+lfbench.Runtime.net         max_count:7

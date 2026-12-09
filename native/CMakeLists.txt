@@ -36,7 +36,7 @@ add_subdirectory(${LF_RUNTIME_REALPATH} reactor-uc)
 lf_build_generated_code(app ${LF_SRC_GEN_DIR}/${FEDERATE} ${TEMPLATE_SRC}/lf_main_posix.c)
 
 target_include_directories(app PRIVATE ${TEMPLATE_SRC})
-target_sources(app PRIVATE ${TEMPLATE_SRC}/benchmark.c ${TEMPLATE_SRC}/benchmark_posix.c)
+target_sources(app PRIVATE ${TEMPLATE_SRC}/benchmark.c ${TEMPLATE_SRC}/benchmark_posix.c ${TEMPLATE_SRC}/benchmark.pb.c)
 if (DEFINED BENCHMARK_BUILD_ID)
   set_source_files_properties(${TEMPLATE_SRC}/benchmark.c PROPERTIES
                               COMPILE_DEFINITIONS BENCHMARK_BUILD_ID=${BENCHMARK_BUILD_ID}u)

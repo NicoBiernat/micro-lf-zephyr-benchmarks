@@ -7,6 +7,8 @@
 
 #include "benchmark.h"
 #include "benchmark_platform.h"
+#include "benchmark.pb.h"
+#include <nanopb/pb_encode.h>
 #if defined(FEDERATED)
 // Not included by reactor-uc.h; only federated programs synchronize clocks.
 #include "reactor-uc/clock_synchronization.h"
@@ -291,7 +293,7 @@ void print_measurements() {
 }
 
 
-// Runtime summary: one fixed-size record per federate (RuntimeRecord, 264 bytes, see benchmark_platform.h),
+// Runtime summary: one fixed-size record per federate (RuntimeRecord, see benchmark_platform.h),
 // independent of the number of neighbors. It shows what the log shows during the dry runs, also when logging is off:
 //   events:       how often reactor-uc reported each RuntimeEvent (dropped messages and events, startup milestones),
 //                 counted by lf_runtime_event_observed below
@@ -339,8 +341,6 @@ static void runtime_record_shutdown(void) {
 
 /** Fill in the counters that are read at the end (events, stacks, CoAP, network) before the upload. */
 static void runtime_record_finish(void) {
-    runtime_record.version = RUNTIME_RECORD_VERSION;
-    runtime_record.num_events = RUNTIME_RECORD_EVENTS;
     for (unsigned i = 0; i < RUNTIME_RECORD_EVENTS; i++) {
         runtime_record.events[i] = benchmark_event_get(i);
     }
@@ -358,65 +358,202 @@ static void print_runtime_record(void) {
            runtime_cycles_recorded ? "startup to shutdown" : "not recorded");
 }
 
-// Build id of the configuration (set by build_benchmark.sh via CMake, see build.json), uploaded first, so the
-// metrics-collector can reject results of firmware from another build. 0: built without build_benchmark.sh.
+// Build id of the configuration (set by build_benchmark.sh via CMake, see build.json), uploaded with the
+// measurements, so the metrics-collector can reject results of firmware from another build. 0: built without
+// build_benchmark.sh.
 #ifndef BENCHMARK_BUILD_ID
 #define BENCHMARK_BUILD_ID 0u
 #endif
 
-static void upload_data(BenchmarkUpload *u) {
-    u->build_id = (uint32_t)BENCHMARK_BUILD_ID;
-    u->count = (uint32_t)measurement_index;
-    u->logical = logical;
-    u->physical = physical;
-    u->latencies = latencies;
-    u->tardy_total = tardy_count;
-    u->tardy_stored = (uint32_t)tardy_stored();
-    u->tardiness = tardiness;
-    u->clock_sync_total = clock_sync_rounds;
-    u->clock_sync_stored = (uint32_t)clock_sync_stored();
-    u->clock_sync = clock_sync_records;
-    u->startup = startup_recorded ? startup_record : NULL;
-    u->shutdown = shutdown_recorded ? shutdown_record : NULL;
-    u->runtime = &runtime_record;
+// ---- Upload: everything as one lfbench.Upload message (proto/benchmark.proto), encoded with nanopb ----
+// The message is never stored as a whole: the measurement, tardiness and clock-sync arrays are encoded by callbacks
+// straight from the arrays above, and the encoded bytes go straight to the transport (BenchmarkPayload). The
+// transport may produce the payload more than once (its size first, then a retry), the bytes are the same each time.
+
+typedef struct {
+    const int64_t *values;
+    size_t count;
+} Int64Array;
+
+typedef struct {
+    lfbench_Upload message; // the scalar fields and the small records; the arrays are callbacks
+    Int64Array logical, physical, latency, tardiness;
+    const ClockSyncRecord *clock_sync;
+    size_t clock_sync_count;
+} UploadSource;
+
+/** Writes the values of `a`, as sfixed64 (fixed) or sint64. */
+static bool encode_int64_values(pb_ostream_t *stream, const Int64Array *a, bool fixed) {
+    for (size_t i = 0; i < a->count; i++) {
+        if (!(fixed ? pb_encode_fixed64(stream, &a->values[i]) : pb_encode_svarint(stream, a->values[i]))) {
+            return false;
+        }
+    }
+    return true;
 }
 
-// Header words of the TCP upload (little-endian on both platforms; checked in benchmark_tcp_segments).
-static uint32_t tcp_words[8];
+/** A repeated int64 field as a packed field: tag, length, values (the length from a sizing pass). */
+static bool encode_packed_int64(pb_ostream_t *stream, const pb_field_iter_t *field, const Int64Array *a, bool fixed) {
+    if (a->count == 0) {
+        return true; // an empty repeated field is not encoded
+    }
+    pb_ostream_t sizing = PB_OSTREAM_SIZING;
+    return encode_int64_values(&sizing, a, fixed) && pb_encode_tag(stream, PB_WT_STRING, field->tag) &&
+           pb_encode_varint(stream, sizing.bytes_written) && encode_int64_values(stream, a, fixed);
+}
 
-size_t benchmark_tcp_segments(const BenchmarkUpload *u, BenchmarkSegment seg[BENCHMARK_TCP_SEGMENTS]) {
-    const uint16_t endian = 1;
-    if (*(const uint8_t *)&endian != 1) {
-        return 0; // big-endian host: the collector expects little-endian values (never the case on our platforms)
+static bool encode_sfixed64_array(pb_ostream_t *stream, const pb_field_iter_t *field, void *const *arg) {
+    return encode_packed_int64(stream, field, (const Int64Array *)*arg, true);
+}
+
+static bool encode_sint64_array(pb_ostream_t *stream, const pb_field_iter_t *field, void *const *arg) {
+    return encode_packed_int64(stream, field, (const Int64Array *)*arg, false);
+}
+
+/** The clock-sync records as repeated lfbench.ClockSyncRound submessages. */
+static bool encode_clock_sync(pb_ostream_t *stream, const pb_field_iter_t *field, void *const *arg) {
+    const UploadSource *src = (const UploadSource *)*arg;
+    for (size_t i = 0; i < src->clock_sync_count; i++) {
+        const ClockSyncRecord *r = &src->clock_sync[i];
+        lfbench_ClockSyncRound round = {
+            .hw_time = r->hw_time,
+            .synced_time = r->synced_time,
+            .offset = r->offset,
+            .rtt = r->rtt,
+            .correction = r->correction,
+            .sequence_number = r->sequence_number,
+            .result = r->result,
+            .priority = r->priority,
+            .master_index = r->master_index,
+        };
+        if (!pb_encode_tag_for_field(stream, field) ||
+            !pb_encode_submessage(stream, lfbench_ClockSyncRound_fields, &round)) {
+            return false;
+        }
     }
-    const size_t len = u->count * sizeof(instant_t);
-    tcp_words[0] = u->build_id;
-    tcp_words[1] = u->count;
-    tcp_words[2] = u->tardy_total;
-    tcp_words[3] = u->tardy_stored;
-    tcp_words[4] = u->clock_sync_total;
-    tcp_words[5] = u->clock_sync_stored;
-    tcp_words[6] = (uint32_t)sizeof(RuntimeRecord);
-    tcp_words[7] = RUNTIME_RECORD_MAGIC;
+    return true;
+}
+
+#define COPY_ARRAY(dst, dst_count, src)                                                                               \
+    do {                                                                                                               \
+        _Static_assert(sizeof(dst) == sizeof(src), "array size differs from proto/benchmark.options");               \
+        memcpy(dst, src, sizeof(src));                                                                                 \
+        dst_count = sizeof(src) / sizeof((src)[0]);                                                                    \
+    } while (0)
+
+/** Fills u with everything that is uploaded. Call after the runtime terminated. */
+static void upload_source_init(UploadSource *u) {
+    lfbench_Upload *m = &u->message;
+    *m = (lfbench_Upload)lfbench_Upload_init_zero;
+    m->build_id = (uint32_t)BENCHMARK_BUILD_ID;
+
+    u->logical = (Int64Array){logical, measurement_index};
+    u->physical = (Int64Array){physical, measurement_index};
+    u->latency = (Int64Array){latencies, measurement_index};
+    m->logical = (pb_callback_t){.funcs.encode = encode_sfixed64_array, .arg = &u->logical};
+    m->physical = (pb_callback_t){.funcs.encode = encode_sfixed64_array, .arg = &u->physical};
+    m->latency = (pb_callback_t){.funcs.encode = encode_sint64_array, .arg = &u->latency};
+
+    m->tardy_total = tardy_count;
+    u->tardiness = (Int64Array){tardiness, tardy_stored()};
+    m->tardiness = (pb_callback_t){.funcs.encode = encode_sint64_array, .arg = &u->tardiness};
+
+    m->clock_sync_total = clock_sync_rounds;
+    u->clock_sync = clock_sync_records;
+    u->clock_sync_count = clock_sync_stored();
+    m->clock_sync = (pb_callback_t){.funcs.encode = encode_clock_sync, .arg = u};
+
+    if (startup_recorded) {
+        m->has_startup = true;
+        m->startup = (lfbench_Startup){.boot_hw = startup_record[0],
+                                       .startup_hw = startup_record[1],
+                                       .startup_physical = startup_record[2],
+                                       .start_time = startup_record[3]};
+    }
+    if (shutdown_recorded) {
+        m->has_shutdown = true;
+        m->shutdown = (lfbench_Shutdown){.shutdown_hw = shutdown_record[0],
+                                         .shutdown_physical = shutdown_record[1],
+                                         .shutdown_time = shutdown_record[2],
+                                         .shutdown_microstep = (uint32_t)shutdown_record[3]};
+        if (shutdown_requested) {
+            m->shutdown.has_request = true;
+            m->shutdown.request = (lfbench_ShutdownRequest){.physical = shutdown_record[4],
+                                                            .time = shutdown_record[5],
+                                                            .microstep = (uint32_t)shutdown_record[6]};
+        }
+    }
+
+    const RuntimeRecord *r = &runtime_record;
+    lfbench_Runtime *rt = &m->runtime;
+    m->has_runtime = true;
+    COPY_ARRAY(rt->events, rt->events_count, r->events);
+    COPY_ARRAY(rt->milestones, rt->milestones_count, r->milestone_hw);
+    rt->cycles_all = r->cycles_all;
+    COPY_ARRAY(rt->cycles, rt->cycles_count, r->cycles);
+    COPY_ARRAY(rt->stack_used, rt->stack_used_count, r->stack_used);
+    COPY_ARRAY(rt->coap, rt->coap_count, r->coap);
+    COPY_ARRAY(rt->net, rt->net_count, r->net);
+}
+
+// The output stream of the encoder: collects the bytes in chunks of BENCHMARK_PAYLOAD_CHUNK (nanopb writes a few
+// bytes at a time) and hands them to the transport.
+typedef struct {
+    BenchmarkWriteFn write;
+    void *ctx;
+    uint8_t chunk[BENCHMARK_PAYLOAD_CHUNK];
+    size_t len;
+} PayloadStream;
+
+static bool payload_flush(PayloadStream *p) {
+    bool ok = p->len == 0 || p->write(p->ctx, p->chunk, p->len);
+    p->len = 0;
+    return ok;
+}
+
+static bool payload_stream_callback(pb_ostream_t *stream, const pb_byte_t *buf, size_t count) {
+    PayloadStream *p = (PayloadStream *)stream->state;
+    while (count > 0) {
+        size_t n = sizeof(p->chunk) - p->len < count ? sizeof(p->chunk) - p->len : count;
+        memcpy(p->chunk + p->len, buf, n);
+        p->len += n;
+        buf += n;
+        count -= n;
+        if (p->len == sizeof(p->chunk) && !payload_flush(p)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+static bool upload_produce(const void *source, BenchmarkWriteFn write, void *ctx) {
+    PayloadStream p = {.write = write, .ctx = ctx, .len = 0};
+    pb_ostream_t stream = {.callback = payload_stream_callback, .state = &p, .max_size = SIZE_MAX, .bytes_written = 0};
+    const UploadSource *u = (const UploadSource *)source;
+    if (!pb_encode(&stream, lfbench_Upload_fields, &u->message)) {
+        printf("Encoding the upload failed: %s\n", PB_GET_ERROR(&stream));
+        return false;
+    }
+    return payload_flush(&p);
+}
+
+size_t benchmark_varint(uint64_t value, uint8_t out[10]) {
     size_t n = 0;
-    seg[n++] = (BenchmarkSegment){&tcp_words[0], 2 * sizeof(uint32_t)}; // build id, count
-    seg[n++] = (BenchmarkSegment){u->logical, len};
-    seg[n++] = (BenchmarkSegment){u->physical, len};
-    seg[n++] = (BenchmarkSegment){u->latencies, len};
-    seg[n++] = (BenchmarkSegment){&tcp_words[2], 2 * sizeof(uint32_t)}; // tardy count, stored
-    seg[n++] = (BenchmarkSegment){u->tardiness, u->tardy_stored * sizeof(interval_t)};
-    seg[n++] = (BenchmarkSegment){&tcp_words[4], 2 * sizeof(uint32_t)}; // clock-sync rounds, stored
-    seg[n++] = (BenchmarkSegment){u->clock_sync, u->clock_sync_stored * sizeof(ClockSyncRecord)};
-    if (u->startup != NULL) {
-        seg[n++] = (BenchmarkSegment){u->startup, STARTUP_RECORD_LEN * sizeof(instant_t)};
-    }
-    if (u->shutdown != NULL) {
-        seg[n++] = (BenchmarkSegment){u->shutdown, SHUTDOWN_RECORD_LEN * sizeof(instant_t)};
-    }
-    seg[n++] = (BenchmarkSegment){u->runtime, sizeof(RuntimeRecord)};
-    seg[n++] = (BenchmarkSegment){&tcp_words[6], 2 * sizeof(uint32_t)}; // runtime record length, magic
+    do {
+        out[n] = (uint8_t)(value & 0x7f);
+        value >>= 7;
+        if (value != 0) {
+            out[n] |= 0x80;
+        }
+        n++;
+    } while (value != 0);
     return n;
 }
+
+// Attempts of the whole upload. Each transport already retransmits lost packets (CoAP: confirmable requests, TCP),
+// so another attempt only helps after a broken connection or a collector that was not running yet. The collector
+// saves a repeated upload only once.
+#define UPLOAD_ATTEMPTS 3
 
 void send_measurements() {
     clock_sync_records_in_order();
@@ -427,16 +564,37 @@ void send_measurements() {
     printf("Tardy inputs: %u (%u tardiness values stored)\n", (unsigned)tardy_count, (unsigned)tardy_stored());
     printf("Clock-sync rounds: %u (%u stored)\n", (unsigned)clock_sync_rounds, (unsigned)clock_sync_stored());
 
-    BenchmarkUpload upload;
-    upload_data(&upload);
-    bool attempted = false;
-    bool ok = benchmark_platform_upload(&upload, &attempted); // prints "Uploading ... via <transport>"
-    if (!attempted) {
+    UploadSource source; // on the stack (~400 bytes): the main thread's stack is free again after lf_start()
+    upload_source_init(&source);
+    size_t size;
+    if (!pb_get_encoded_size(&size, lfbench_Upload_fields, &source.message)) {
+        printf("Encoding the upload failed\n");
+        print_measurements();
+        return;
+    }
+    BenchmarkPayload payload = {.size = size, .produce = upload_produce, .source = &source};
+    printf("Uploading %u measurements (build id %u, %u bytes)\n", (unsigned)measurement_index,
+           (unsigned)BENCHMARK_BUILD_ID, (unsigned)size);
+    BenchmarkUploadResult result = BENCHMARK_UPLOAD_FAILED;
+    for (int attempt = 1; attempt <= UPLOAD_ATTEMPTS && result == BENCHMARK_UPLOAD_FAILED; attempt++) {
+        result = benchmark_platform_upload(&payload); // prints the transport
+        if (result == BENCHMARK_UPLOAD_FAILED) {
+            printf("Upload attempt %d/%d failed\n", attempt, UPLOAD_ATTEMPTS);
+        }
+    }
+    switch (result) {
+    case BENCHMARK_UPLOAD_OK:
+        printf("Uploaded measurements\n");
+        break;
+    case BENCHMARK_UPLOAD_REJECTED:
+        printf("The metrics-collector rejected the upload (firmware of another build?)\n");
+        break;
+    case BENCHMARK_UPLOAD_NO_TRANSPORT:
         printf("No upload transport, printing the measurements instead of uploading them\n");
         print_measurements();
-    } else if (ok) {
-        printf("Uploaded measurements\n");
-    } else {
+        break;
+    default:
         printf("Uploading measurements failed\n");
+        break;
     }
 }

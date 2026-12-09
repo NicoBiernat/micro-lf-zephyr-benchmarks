@@ -8,7 +8,8 @@
 //	<id>-shutdown.csv   shutdown record (lifecycle.go)
 //	<id>-runtime.csv    runtime record: dropped messages, CPU and stack use, CoAP and network counters (runtime.go)
 //
-// All values are little-endian, as the devices (armv6m) store them, without network encoding.
+// The records are decoded from the upload (package upload) or, for the legacy upload, from their little-endian
+// binary layout (package legacy; the field order and sizes of the types here are that layout).
 package records
 
 import (
