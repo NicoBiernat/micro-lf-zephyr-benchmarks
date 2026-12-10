@@ -32,11 +32,12 @@ Per build directory (from build_benchmark.sh):
     spares. A missing pinned board or too few boards stop the batch (or, with --keep-going, skip this run).
  2. Starts the metrics-collector (-build), the log-collector (network logs of the run) and the native federates of
     the build (e.g. the Star sender on this host).
- 3. Updates the boards with linc-updater, one updater per contiguous range of controller ids (the ids in between,
-    e.g. the skipped DLAN boards .14-.16, are not touched). The updater serves <id>.bin by controller id, so the
-    binaries are copied to <logs>/<run>/firmware/<controller>.bin first (removed after the update). A board is updated when the updater reports the transfer as
+ 3. Updates all boards of the run with one linc-updater, so they get the update command at the same time and the
+    startup does not depend on the placement. The updater serves <id>.bin by controller id and updates exactly the
+    controllers that have one (linc-updater since 2026-12-10; older ones are refused), so the binaries are copied to
+    <logs>/<run>/firmware/<controller>.bin first (removed after the update). A board is updated when the updater reports the transfer as
     complete and the board stops answering linc (it rebooted into the benchmark). Failed boards (still in linc after
-    --update-timeout, or a failed transfer) are retried one by one, up to --retries times. A board that does not answer
+    --update-timeout, or a failed transfer) are retried together, up to --retries times. A board that does not answer
     linc at all cannot be updated: the batch stops (the run could not start without it).
  4. Waits until the metrics-collector reports that all federates uploaded, then until every board runs linc again
     (each board reboots into linc after its upload). Without a complete upload by the run timeout (the build's LF timeout
@@ -188,6 +189,11 @@ def fmt_ids(ids):
     return ", ".join(str(i) for i in sorted(ids)) if len(ids) <= 12 else f"{len(ids)} boards"
 
 
+def fmt_ranges(ids):
+    """e.g. 13,17-100,102-131"""
+    return ",".join(f"{lo}-{hi}" if hi > lo else str(lo) for lo, hi in ranges(ids))
+
+
 def ranges(ids):
     """Contiguous ranges of the sorted ids, e.g. [13, 17, 18, 19] -> [(13, 13), (17, 19)]."""
     out = []
@@ -252,11 +258,25 @@ class SudoProc(Proc):
         self.file.close()
 
 
-def updater_cmd(args, build_dir, lo, hi):
-    """linc-updater as on the Lighthouse server; only the firmware path and the id range change per call."""
-    return [args.updater, "-multi-binary=true", "-firmware-path", str(build_dir.resolve()),
-            "-private-key-path", args.private_key, "-limit-id-lower", str(lo), "-limit-id-upper", str(hi),
+def updater_cmd(args, fw_dir, ids):
+    """linc-updater as on the Lighthouse server. In multi-binary mode it updates exactly the controllers that have a
+    <id>.bin in fw_dir (linc-updater since 2026-12-10); the id limits are only a second filter."""
+    return [args.updater, "-multi-binary=true", "-firmware-path", str(fw_dir.resolve()),
+            "-private-key-path", args.private_key, "-limit-id-lower", str(min(ids)), "-limit-id-upper", str(max(ids)),
             *args.updater_arg]
+
+
+# Help text of linc-updater's -limit-id-lower since it takes the ids from the <id>.bin files (an older updater would
+# send the update command to every board in min..max, also to boards that are not in the run).
+UPDATER_IDS_FROM_BINARIES = "filter on the ids of the <id>.bin files"
+
+
+def check_updater(updater):
+    """Stops if linc-updater is too old to take the ids from the <id>.bin files."""
+    out = subprocess.run([updater, "-h"], capture_output=True, text=True, timeout=10)
+    if UPDATER_IDS_FROM_BINARIES not in out.stdout + out.stderr:
+        raise SystemExit(f"{updater} is too old: it must take the ids from the <id>.bin files (linc branch "
+                         "linc-updater-ids-from-binaries, 2026-12-10)")
 
 
 COMPLETE = re.compile(r"\[ID: (\d+) \|[^\]]*\] Update transfer complete")
@@ -264,12 +284,13 @@ NO_LINC = re.compile(r"\[ID: (\d+)\] (?:error|Error)")
 SKIPPED = re.compile(r"\[ID: (\d+)\] \(Version \d+\) Skipping update")  # linc version != -update-only-version
 
 
-def update_range(args, build_dir, logdir, lo, hi, attempt):
-    """One linc-updater for the ids lo..hi: returns (updated, failed, unreachable)."""
-    ids = set(range(lo, hi + 1))
-    name = f"linc-updater-{lo}-{hi}" + (f"-retry{attempt}" if attempt else "")
+def update_set(args, fw_dir, logdir, ids, attempt):
+    """One linc-updater for the controllers that have a <id>.bin in fw_dir (= ids), all at the same time: returns
+    (updated, failed, unreachable)."""
+    ids = set(ids)
+    name = "linc-updater" + (f"-retry{attempt}" if attempt else "")
     proc = SudoProc if args.sudo else Proc
-    p = proc(name, updater_cmd(args, build_dir, lo, hi), logdir, cwd=args.updater_dir)
+    p = proc(name, updater_cmd(args, fw_dir, ids), logdir, cwd=args.updater_dir)
     deadline = time.monotonic() + args.update_timeout
     updated, unreachable = set(), set()
     try:
@@ -296,28 +317,31 @@ def update_range(args, build_dir, logdir, lo, hi, attempt):
     return updated, failed, unreachable
 
 
-def update_boards(args, build_dir, logdir, ids, status):
-    """Updates all boards; returns the boards that could not be updated."""
-    failed, unreachable = set(), set()
-    for lo, hi in ranges(ids):
-        log(f"  updating {lo}..{hi}")
-        _, f, u = update_range(args, build_dir, logdir, lo, hi, 0)
-        failed |= f
-        unreachable |= u
+def update_boards(args, staging, logdir, ids, status):
+    """Updates all boards of the run with one updater (staging holds exactly their <controller>.bin), so they all get
+    the update command at the same time; failed boards are retried together. Returns the boards that could not be
+    updated."""
+    log(f"  updating {fmt_ranges(ids)}")
+    _, failed, unreachable = update_set(args, staging, logdir, ids, 0)
     for attempt in range(1, args.retries + 1):
         if not failed:
             break
         log(f"  retry {attempt}: {fmt_ids(failed)}")
         status["retried"] = sorted(set(status["retried"]) | failed)
-        still = set()
+        retry = set()
         for i in sorted(failed):
             if i not in linc_alive([i]):  # booted the benchmark after all, or hangs
                 status["notes"].append(f"{i}: not in linc before retry {attempt} (counted as updated)")
-                continue
-            _, f, u = update_range(args, build_dir, logdir, i, i, attempt)
-            still |= f
-            unreachable |= u
-        failed = still
+            else:
+                retry.add(i)
+        if not retry:
+            break
+        retry_dir = staging / f"retry{attempt}"
+        retry_dir.mkdir()
+        for i in retry:
+            shutil.copyfile(staging / f"{i}.bin", retry_dir / f"{i}.bin")
+        _, failed, u = update_set(args, retry_dir, logdir, retry, attempt)
+        unreachable |= u
     return failed, unreachable
 
 
@@ -569,7 +593,7 @@ def main():
                     help="run linc-updater without sudo (it needs root for the TFTP port 69)")
     ap.add_argument("--updater-arg", action="append", default=None,
                     help="argument for linc-updater, repeatable; replaces the defaults " + " ".join(UPDATER_ARGS))
-    ap.add_argument("--update-timeout", type=float, default=180, help="seconds for one updater (range or retry)")
+    ap.add_argument("--update-timeout", type=float, default=180, help="seconds for one updater (all boards, or a retry)")
     ap.add_argument("--retries", type=int, default=2, help="retries per board whose update failed")
     ap.add_argument("--run-timeout", type=float, default=None,
                     help="seconds after the update start until the run is given up and stopped remotely (default: "
@@ -603,6 +627,7 @@ def main():
             ap.error(f"{t} not found (see --help)")
     args.updater, args.private_key = str(Path(args.updater).resolve()), str(Path(args.private_key).resolve())
     args.updater_dir = str(Path(args.updater).parent)
+    check_updater(args.updater)
     args.pool = args.boards - args.exclude
     for b in args.builds:
         if not (b / "build.json").exists():

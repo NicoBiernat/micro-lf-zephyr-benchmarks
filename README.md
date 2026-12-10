@@ -150,7 +150,8 @@ and the LF address of the federate it runs, which the firmware takes from the ge
   parameter, e.g. RunningLight; and every program built with `build.sh`): the address stays
   `192.168.1.<id>`, and the firmware only starts on controller `<id>` (on any other board it reboots into linc).
 
-With `linc-updater -multi-binary` by hand, the binaries are flashed by name, i.e. federate `<id>` on controller `<id>`.
+With `linc-updater -multi-binary` by hand, the binaries are flashed by name, i.e. federate `<id>` on controller `<id>`,
+and only the controllers that have a `<id>.bin` in the directory get the update (linc-updater since 2026-12-10).
 
 Every binary uploads the build id of its configuration with its measurements, so the metrics-collector only accepts
 results of firmware from the build directory it was started on:
@@ -191,7 +192,9 @@ To run several builds one after the other, use `scripts/run_benchmarks.py` on th
   controller or a spare from the pool `--boards 13-131` without `--exclude 14-16`, the DLAN boards) and writes
   `placement.json` to the run's logs and results (the analysis adds the board as `controller` to `federates.csv`);
 - starts the collectors and the native federates;
-- updates the boards with one `linc-updater` per contiguous id range, and retries failed boards;
+- updates all boards of the run with one `linc-updater` at the same time (it updates exactly the controllers that have
+  a `<id>.bin` in its firmware directory; linc-updater since 2026-12-10, older ones are refused), and retries failed
+  boards;
 - waits for all uploads and for every board to be back in linc;
 - stops everything again.
 
