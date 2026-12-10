@@ -341,8 +341,8 @@ EXPERIMENTS = [
                lambda r: _is("LatencyChain")(r) and not _plain_chain(r), ["n", "clock_sync_period_ms"],
                [*METRIC, ("per_hop_us", "e2e/(n+1) [µs]"), ("per_hop_fit_us", "fit [µs/hop]"), *LAG,
                 ("tardy_total", "tardy")],
-               # n = forwarders (n_fwds + 1); 111 and 115 with clock_sync_period = 2 s
-               [("n", "metric"), ("n", "per_hop"), ("n", "clock_error")], planned=(7, 15, 31, 63, 95, 111, 115),
+               # n = forwarders (n_fwds + 1); 111 and 114 with clock_sync_period = 2 s (114: the pool without .14–.16 and .101)
+               [("n", "metric"), ("n", "per_hop"), ("n", "clock_error")], planned=(7, 15, 31, 63, 95, 111, 114),
                findings=t11_findings),
     Experiment("T1.1-plain", "LatencyChain without the clock-sync star: clock sync along the chain", "RQ1, RQ2",
                "The clock sync along the chain is string-unstable: the deep forwarders converge late or never and "
