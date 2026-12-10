@@ -28,7 +28,7 @@ only needs `--exclude <id>` (or nothing: it is replaced by a spare automatically
 Per build directory (from build_benchmark.sh):
  1. Pre-flight and placement: every pinned board must run linc (answers linc's get-version request on UDP port 80).
     Boards of a previous run that is still going are waited for, at most --linc-wait (the task watchdog resets a board
-    after 900 s at the latest); the preferred boards of free federates at most --spare-wait, then they are replaced by
+    after 3600 s at the latest, --stop stops it right away); the preferred boards of free federates at most --spare-wait, then they are replaced by
     spares. A missing pinned board or too few boards stop the batch (or, with --keep-going, skip this run).
  2. Starts the metrics-collector (-build), the log-collector (network logs of the run) and the native federates of
     the build (e.g. the Star sender on this host).
@@ -39,8 +39,9 @@ Per build directory (from build_benchmark.sh):
     --update-timeout, or a failed transfer) are retried one by one, up to --retries times. A board that does not answer
     linc at all cannot be updated: the batch stops (the run could not start without it).
  4. Waits until the metrics-collector reports that all federates uploaded, then until every board runs linc again
-    (each board reboots into linc after its upload). Without a complete upload, it waits until --run-timeout after the
-    update (the task watchdog resets every board by then), so the next run starts on a clean federation.
+    (each board reboots into linc after its upload). Without a complete upload by the run timeout (the build's LF timeout
+    plus a margin, see --run-timeout), it stops the federation remotely and waits until the boards are back in linc,
+    so the next run starts on a clean federation.
  5. Stops the collectors and native federates and writes run.json-like status to <logs>/<run>/status.json and one
     line per run to <logs>/batch-<start>.log.
 
@@ -75,7 +76,11 @@ GET_VERSION = bytes([0x01, 0x00, 0x01])
 REMOTE_STOP_PORT = 7777  # src/remote_stop.h
 REMOTE_STOP_MAGIC = b"LF-REMOTE-STOP-v1"
 REMOTE_STOP_TIMEOUT_S = 15  # a board reboots at the latest this long after a stop that it did not finish
-WATCHDOG_S = 900  # TIMEOUT_SEC in src/lf_main.c: never fed, so every board is back in linc by then
+WATCHDOG_S = 3600  # TIMEOUT_SEC in src/lf_main.c: never fed, so every board is back in linc by then
+OLD_WATCHDOG_S = 900  # TIMEOUT_SEC of the builds before 2026-12-10
+# A run is given up (and stopped remotely) this long after the update started plus the LF timeout of the build:
+# update (≤ 40 s), boot and startup (≤ 35 s), shutdown and upload, with margin.
+RUN_MARGIN_S = 180
 # linc-updater as used on the Lighthouse server (besides -multi-binary, -firmware-path, -private-key-path, ids)
 UPDATER_ARGS = ["-tftp=true", "-send-update-command=true", "-nonce-in-filename=true", "-send-tftp-retry-config=true",
                 "-update-only-version", "11", "-run-from-dfu=true"]
@@ -125,6 +130,18 @@ def wait_linc(ids, deadline, what):
             last = set(missing)
         time.sleep(5)
     return missing
+
+
+def run_timeout(args, info):
+    """Seconds after the update start until a run is given up: --run-timeout, else the LF timeout of the build (build
+    key timeout) + RUN_MARGIN_S; builds without the key: the 900-s watchdog of their time."""
+    if args.run_timeout is not None:
+        return args.run_timeout
+    t = str(info.get("config", {}).get("timeout", "")).strip()
+    m = re.fullmatch(r"(\d+)\s*(ms|s|min|h)", t)
+    if not m:
+        return OLD_WATCHDOG_S + 30
+    return int(m.group(1)) * {"ms": 1e-3, "s": 1, "min": 60, "h": 3600}[m.group(2)] + RUN_MARGIN_S
 
 
 def send_stop(ips, rounds=3):
@@ -438,8 +455,10 @@ def run_one(args, build_dir, batch_log):
         else:
             log(f"  all {len(ids)} boards updated in {status['update_s']} s")
 
-        # The run: until all federates uploaded (or the watchdog has reset every board).
-        deadline = t_update + args.run_timeout
+        # The run: until all federates uploaded, at most the LF timeout of the build + RUN_MARGIN_S (then the
+        # federation is stopped remotely).
+        timeout_s = run_timeout(args, info)
+        deadline = t_update + timeout_s
         collector = procs[0]
         done = re.compile(r"All \d+ federates of .* uploaded")
         while time.monotonic() < deadline and not (failed or unreachable):
@@ -447,6 +466,12 @@ def run_one(args, build_dir, batch_log):
                 break
             time.sleep(5)
         complete = bool(done.search(collector.text()))
+        if not complete and not (failed or unreachable):
+            log(f"  no complete upload {round(timeout_s)} s after the update: stopping the federation (remote stop)")
+            status["notes"].append(f"run timeout ({round(timeout_s)} s): remote stop")
+            stop_until_back([f["ip"] for f in feds], ids, time.monotonic() + REMOTE_STOP_TIMEOUT_S + 60)
+            time.sleep(2)  # the last uploads reach the collector
+            complete = bool(done.search(collector.text()))
         status["run_s"] = round(time.monotonic() - t_update)
         log(f"  {'all federates uploaded' if complete else 'results incomplete'} after {status['run_s']} s")
         back = wait_linc(ids, max(deadline, time.monotonic()) + 60, "after the run")
@@ -546,11 +571,13 @@ def main():
                     help="argument for linc-updater, repeatable; replaces the defaults " + " ".join(UPDATER_ARGS))
     ap.add_argument("--update-timeout", type=float, default=180, help="seconds for one updater (range or retry)")
     ap.add_argument("--retries", type=int, default=2, help="retries per board whose update failed")
-    ap.add_argument("--run-timeout", type=float, default=WATCHDOG_S + 30,
-                    help="seconds after the update start until the run is given up (the watchdog has reset every "
-                         "board by then)")
-    ap.add_argument("--linc-wait", type=float, default=WATCHDOG_S + 60,
-                    help="seconds to wait for boards that are not in linc before a run")
+    ap.add_argument("--run-timeout", type=float, default=None,
+                    help="seconds after the update start until the run is given up and stopped remotely (default: "
+                         f"the build's LF timeout + {RUN_MARGIN_S} s; builds without a timeout key: "
+                         f"{OLD_WATCHDOG_S + 30} s)")
+    ap.add_argument("--linc-wait", type=float, default=300,
+                    help="seconds to wait for boards that are not in linc before a run (a hung board of an earlier "
+                         f"run comes back after the {WATCHDOG_S} s watchdog at the latest; stop it with --stop)")
     ap.add_argument("--boards", type=parse_ids, default=parse_ids("13-131"),
                     help="controller ids the federates may run on (default 13-131)")
     ap.add_argument("--exclude", type=parse_ids, default=parse_ids("14-16"),

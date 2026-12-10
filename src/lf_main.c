@@ -49,7 +49,9 @@ LOG_MODULE_REGISTER(BENCHMARK);
 
 // Never fed (see below): resets the board TIMEOUT_SEC after boot at the latest, so it covers startup (up to ≈ 70 s at
 // n ≈ 118) + the longest run (FullyConnected to_all: 1000 rounds of up to 650 ms) + the upload.
-static const uint32_t TIMEOUT_SEC = 900; // 900s = 15 min
+// Fixed upper limit of every run (the task watchdog is never fed). Runs end through their LF @timeout (build key
+// timeout) or a remote stop long before; this only resets a board that hangs. run_benchmarks.py: WATCHDOG_S.
+static const uint32_t TIMEOUT_SEC = 3600; // 3600s = 60 min
 
 #if defined(CONFIG_COAP)
 #include <zephyr/net/coap.h>

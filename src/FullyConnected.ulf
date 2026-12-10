@@ -49,7 +49,7 @@ preamble {=
 =}
 
 @logging("WARN")
-@timeout(720s) // safety net in case messages are lost (to_all: 1000 rounds take up to 650 s at P = 650 ms); below the 900-s task watchdog minus startup
+@timeout(720s) // config: timeout -- safety net in case messages are lost (to_all: 1000 rounds take up to 650 s at P = 650 ms)
 federated reactor(
     n_workers: int = 2,
     warmup: time = 0s,

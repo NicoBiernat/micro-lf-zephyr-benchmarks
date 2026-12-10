@@ -62,7 +62,7 @@ preamble {=
 =}
 
 @logging("WARN")
-@timeout(550s) // safety net in case messages are lost
+@timeout(550s) // config: timeout -- safety net in case messages are lost; longer runs: timeout = 1.1 * 1000 * period + 60s
 federated reactor(
     n_receivers: int = 1,
     warmup: time = 0s,
