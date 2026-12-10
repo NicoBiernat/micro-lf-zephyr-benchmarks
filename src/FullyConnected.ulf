@@ -70,6 +70,7 @@ federated reactor(
 }
 
 reactor Worker(bank_index: int = 0, n_workers: int = 2, warmup: time = 0s, period: time = 20ms, to_all: bool = false) {
+    physical action remote_stop // an external stop request (src/remote_stop.h)
     input[n_workers] in: msg_t
     output[n_workers] out: msg_t
 
@@ -83,7 +84,8 @@ reactor Worker(bank_index: int = 0, n_workers: int = 2, warmup: time = 0s, perio
     state pongs: int = 0        // pongs of the current round received so far
     state incomplete: int = 0   // rounds whose pongs were not all received before the next round started
 
-    reaction(startup) {=
+    reaction(startup) -> remote_stop {=
+        remote_stop_register((Action *)remote_stop); // see src/remote_stop.h
         record_startup(env);
         printf("Worker #%d startup (%d workers, to_all=%d)\n", self->bank_index, self->n_workers, self->to_all);
     =}
@@ -152,5 +154,9 @@ reactor Worker(bank_index: int = 0, n_workers: int = 2, warmup: time = 0s, perio
         } else {
             printf("Worker #%d shutdown\n", self->bank_index);
         }
+    =}
+
+    reaction(remote_stop) {=
+        remote_stop_reaction(env); // requests the shutdown of the federation
     =}
 }

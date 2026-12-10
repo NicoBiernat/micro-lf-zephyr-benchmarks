@@ -88,11 +88,13 @@ reactor Sender(
     cycle_time: time = 20s,
     first_receiver_id: int = 14
 ) {
+    physical action remote_stop // an external stop request (src/remote_stop.h)
     output[n_receivers] out: chunk_t
 
     timer frame(warmup, period)
 
-    reaction(startup) {=
+    reaction(startup) -> remote_stop {=
+        remote_stop_register((Action *)remote_stop); // see src/remote_stop.h
         record_startup(env); // federation startup time, see lf_main.c
         printf("Lighthouse: sender startup (%d receivers, animation %d)\n", self->n_receivers, self->animation);
     =}
@@ -118,6 +120,10 @@ reactor Sender(
         record_shutdown(env); // federation shutdown time, see lf_main.c
         printf("Lighthouse: sender shutdown\n");
     =}
+
+    reaction(remote_stop) {=
+        remote_stop_reaction(env); // requests the shutdown of the federation
+    =}
 }
 
 reactor Receiver(
@@ -126,6 +132,7 @@ reactor Receiver(
     late_threshold: time = 10ms,
     late_hold: time = 200ms
 ) {
+    physical action remote_stop // an external stop request (src/remote_stop.h)
     preamble {=
         #include "lamps.h" // lamp driver (Zephyr), only the receivers drive lamps
     =}
@@ -135,7 +142,8 @@ reactor Receiver(
     state late_until: instant_t = 0 // logical time until which the late indicator is shown
     state late: int = 0 // number of chunks shown with a lag above late_threshold
 
-    reaction(startup) {=
+    reaction(startup) -> remote_stop {=
+        remote_stop_register((Action *)remote_stop); // see src/remote_stop.h
         record_startup(env); // federation startup time, see lf_main.c
         if (lamps_init(lh_num_lamps(node_id())) < 0) {
             printf("Receiver #%d: lamp SPI not ready\n", self->bank_index);
@@ -170,5 +178,9 @@ reactor Receiver(
         record_shutdown(env); // federation shutdown time, see lf_main.c
         lamps_set_all(0, 0, 0);
         printf("Receiver #%d shutdown (%d late chunks)\n", self->bank_index, self->late);
+    =}
+
+    reaction(remote_stop) {=
+        remote_stop_reaction(env); // requests the shutdown of the federation
     =}
 }

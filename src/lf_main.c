@@ -32,6 +32,10 @@
 
 #include "lf_start.h"
 #include "reactor-uc/clock_synchronization.h"
+#include "remote_stop.h"
+
+#include <zephyr/net/net_context.h>
+#include <zephyr/net/net_pkt.h>
 
 #define IS_MAIN_C
 #include "main.h"
@@ -250,6 +254,84 @@ static void start_net_monitor(void) {
 }
 #endif
 
+// Remote stop (see remote_stop.h): a UDP packet with REMOTE_STOP_MAGIC to REMOTE_STOP_PORT. The callback runs in
+// the network receive thread, so the listener needs no thread or stack of its own, only a net_context (and its
+// connection handler, see NET_MAX_CONTEXTS/NET_MAX_CONN in prj.conf).
+static struct net_context *remote_stop_ctx;
+static struct k_timer remote_stop_timer;
+
+// Runs in the system clock interrupt: the shutdown did not finish in time (e.g. a neighbor is gone already).
+static void remote_stop_timeout(struct k_timer *timer) {
+    (void)timer;
+    sys_reboot(SYS_REBOOT_COLD); // reboot into linc-boot bootloader
+}
+
+static void remote_stop_received(struct net_context *ctx, struct net_pkt *pkt, union net_ip_header *ip_hdr,
+                                 union net_proto_header *proto_hdr, int status, void *user_data) {
+    (void)ctx;
+    (void)ip_hdr;
+    (void)proto_hdr;
+    (void)status;
+    (void)user_data;
+    if (pkt == NULL) {
+        return;
+    }
+    // The cursor is at the UDP payload (as for sockets).
+    char payload[sizeof(REMOTE_STOP_MAGIC) - 1];
+    bool valid = net_pkt_remaining_data(pkt) == sizeof(payload) && net_pkt_read(pkt, payload, sizeof(payload)) == 0 &&
+                 memcmp(payload, REMOTE_STOP_MAGIC, sizeof(payload)) == 0;
+    net_pkt_unref(pkt);
+    if (!valid) {
+        return;
+    }
+    switch (remote_stop_request()) {
+    case REMOTE_STOP_NOT_STARTED:
+        printk("Remote stop before the startup: rebooting\n");
+        sys_reboot(SYS_REBOOT_COLD); // nothing recorded yet, nothing to upload
+        break;
+    case REMOTE_STOP_SCHEDULED:
+        printk("Remote stop: shutdown requested, reboot in %d s at the latest\n", REMOTE_STOP_TIMEOUT_S);
+        k_timer_start(&remote_stop_timer, K_SECONDS(REMOTE_STOP_TIMEOUT_S), K_NO_WAIT);
+        break;
+    case REMOTE_STOP_IGNORED:
+        break;
+    }
+}
+
+static void start_remote_stop_listener(void) {
+    k_timer_init(&remote_stop_timer, remote_stop_timeout, NULL);
+    struct net_sockaddr_in addr = {
+        .sin_family = NET_AF_INET,
+        .sin_port = net_htons(REMOTE_STOP_PORT),
+        .sin_addr = {.s_addr = NET_INADDR_ANY},
+    };
+    int ret = net_context_get(NET_AF_INET, NET_SOCK_DGRAM, NET_IPPROTO_UDP, &remote_stop_ctx);
+    if (ret == 0) {
+        ret = net_context_bind(remote_stop_ctx, (struct net_sockaddr *)&addr, sizeof(addr));
+    }
+    if (ret == 0) {
+        ret = net_context_recv(remote_stop_ctx, remote_stop_received, K_NO_WAIT, NULL);
+    }
+    if (ret != 0) {
+        printf("Remote stop not available (%d)\n", ret); // the run is not affected, only the stop
+        if (remote_stop_ctx != NULL) {
+            net_context_put(remote_stop_ctx);
+            remote_stop_ctx = NULL;
+        }
+    }
+}
+
+// After lf_start() returned: the upload has its own timeouts (and the task watchdog still runs), so neither the
+// forced reboot nor the listener is needed any more. Frees the context for the upload socket.
+static void stop_remote_stop_listener(void) {
+    remote_stop_end();
+    k_timer_stop(&remote_stop_timer);
+    if (remote_stop_ctx != NULL) {
+        net_context_put(remote_stop_ctx);
+        remote_stop_ctx = NULL;
+    }
+}
+
 int main(void) {
     if (0 != init()) { // platform dependent custom initialization
         printf("Init failed, rebooting...\n");
@@ -268,9 +350,11 @@ int main(void) {
 #endif
     start_net_monitor();
 #endif
+    start_remote_stop_listener();
     printf("Initialized, starting micro-LF runtime!\n");
     record_lf_start_time();
     lf_start(); // run lingua franca (until LF shutdown/timeout)
+    stop_remote_stop_listener();
 
     printf("micro-LF runtime terminated, sending measurements...\n");
 #if NET_MONITOR_PERIOD_MS > 0 && defined(CLKMON)

@@ -6,6 +6,7 @@
 #include "reactor-uc/reactor-uc.h"
 #include <stdbool.h>
 #include "main.h"
+#include "remote_stop.h" // every federate reactor has a remote stop (physical action)
 
 void send_measurements(void);
 

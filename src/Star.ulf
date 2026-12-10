@@ -104,12 +104,14 @@ reactor Sender(
     lamps: bool = false,
     first_receiver_id: int = 14
 ) {
+    physical action remote_stop // an external stop request (src/remote_stop.h)
     output[n_receivers] out: chunk_t
     input[n_receivers] reply: instant_t // send time of the frame, echoed by the receivers
 
     timer frame(warmup, period)
 
-    reaction(startup) {=
+    reaction(startup) -> remote_stop {=
+        remote_stop_register((Action *)remote_stop); // see src/remote_stop.h
         record_startup(env); // federation startup time, see lf_main.c
         printf("Sender startup (%d receivers)\n", self->n_receivers);
     =}
@@ -158,6 +160,10 @@ reactor Sender(
         record_shutdown(env); // federation shutdown time, see lf_main.c
         printf("Sender shutdown\n");
     =}
+
+    reaction(remote_stop) {=
+        remote_stop_reaction(env); // requests the shutdown of the federation
+    =}
 }
 
 reactor Receiver(
@@ -167,6 +173,7 @@ reactor Receiver(
     lamps: bool = false,
     replies: bool = false
 ) {
+    physical action remote_stop // an external stop request (src/remote_stop.h)
     preamble {=
         #include "lamps.h" // lamp driver (Zephyr), only the receivers drive lamps
     =}
@@ -178,7 +185,8 @@ reactor Receiver(
 
     state chunk: chunk_t // the latest chunk, shown at the next display time
 
-    reaction(startup) {=
+    reaction(startup) -> remote_stop {=
+        remote_stop_register((Action *)remote_stop); // see src/remote_stop.h
         record_startup(env); // federation startup time, see lf_main.c
         printf("Receiver #%d startup\n", self->bank_index);
         if (self->lamps && lamps_init(lh_num_lamps(node_id())) < 0) {
@@ -216,5 +224,9 @@ reactor Receiver(
     reaction(shutdown) {=
         record_shutdown(env); // federation shutdown time, see lf_main.c
         printf("Receiver #%d shutdown\n", self->bank_index);
+    =}
+
+    reaction(remote_stop) {=
+        remote_stop_reaction(env); // requests the shutdown of the federation
     =}
 }

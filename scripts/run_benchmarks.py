@@ -44,6 +44,14 @@ Per build directory (from build_benchmark.sh):
  5. Stops the collectors and native federates and writes run.json-like status to <logs>/<run>/status.json and one
     line per run to <logs>/batch-<start>.log.
 
+Ctrl-C during a run stops the federation (remote stop, see src/remote_stop.h): a stop packet to every board of the
+run (boards that have not started yet reboot right away), SIGINT to the native federates (which then request the
+shutdown of the federation, too), then it waits until the boards are back in linc (they upload what they measured
+so far) and stops the batch. The stop is repeated every 2 s until the boards are back, for boards that were still
+booting. Ctrl-C again only stops the waiting; the processes are always stopped. A federation started otherwise (e.g.
+a demo whose runner was killed) is stopped with `./run_benchmarks.py --stop builds/<name>` (repeated for 30 s).
+The run's status (result "stopped") is in <logs>/<run>/status.json.
+
 Everything a process prints goes to <logs>/<run>/<process>.log; the device logs to <logs>/<run>/<ip>.log.
 """
 
@@ -51,6 +59,7 @@ import argparse
 import json
 import os
 import re
+import shlex
 import shutil
 import signal
 import socket
@@ -63,6 +72,9 @@ from pathlib import Path
 BOARD_PREFIX = "192.168.1."
 LINC_PORT = 80
 GET_VERSION = bytes([0x01, 0x00, 0x01])
+REMOTE_STOP_PORT = 7777  # src/remote_stop.h
+REMOTE_STOP_MAGIC = b"LF-REMOTE-STOP-v1"
+REMOTE_STOP_TIMEOUT_S = 15  # a board reboots at the latest this long after a stop that it did not finish
 WATCHDOG_S = 900  # TIMEOUT_SEC in src/lf_main.c: never fed, so every board is back in linc by then
 # linc-updater as used on the Lighthouse server (besides -multi-binary, -firmware-path, -private-key-path, ids)
 UPDATER_ARGS = ["-tftp=true", "-send-update-command=true", "-nonce-in-filename=true", "-send-tftp-retry-config=true",
@@ -115,6 +127,46 @@ def wait_linc(ids, deadline, what):
     return missing
 
 
+def send_stop(ips, rounds=3):
+    """Remote stop: the stop packet to every address (the LF address of a board), a few times in case one is lost."""
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+        for r in range(rounds):
+            if r:
+                time.sleep(0.1)
+            for ip in ips:
+                try:
+                    s.sendto(REMOTE_STOP_MAGIC, (ip, REMOTE_STOP_PORT))
+                except OSError as e:
+                    log(f"  stop to {ip} failed: {e}")
+
+
+def stop_until_back(ips, ids, deadline):
+    """Sends the stop every 2 s until every board in ids (controller ids) runs linc again or the deadline passes, so
+    boards that were still booting when the first stop went out get it, too. Returns the boards still missing."""
+    missing, last = set(ids), None
+    while True:
+        send_stop(ips, rounds=1)
+        missing -= linc_alive(missing, rounds=1)
+        if not missing or time.monotonic() >= deadline:
+            return missing
+        if missing != last:
+            log(f"  after the stop: waiting for {len(missing)} board(s) to run linc: {fmt_ids(missing)}")
+            last = set(missing)
+        time.sleep(2)
+
+
+class NoInterrupt:
+    """Ignores Ctrl-C (SIGINT) inside the block, e.g. while processes are stopped: an interrupted cleanup would leave
+    them running (linc-updater runs as root in its own session and keeps TFTP port 69)."""
+
+    def __enter__(self):
+        self.previous = signal.signal(signal.SIGINT, signal.SIG_IGN)
+
+    def __exit__(self, *exc):
+        signal.signal(signal.SIGINT, self.previous)
+        return False
+
+
 def fmt_ids(ids):
     return ", ".join(str(i) for i in sorted(ids)) if len(ids) <= 12 else f"{len(ids)} boards"
 
@@ -133,8 +185,8 @@ def ranges(ids):
 class Proc:
     """A background process with its output in a log file."""
 
-    def __init__(self, name, cmd, logdir, cwd=None):
-        self.name, self.path = name, logdir / f"{name}.log"
+    def __init__(self, name, cmd, logdir, cwd=None, stop_timeout=5):
+        self.name, self.path, self.stop_timeout = name, logdir / f"{name}.log", stop_timeout
         self.file = open(self.path, "ab")
         self.p = subprocess.Popen(cmd, stdout=self.file, stderr=subprocess.STDOUT, cwd=cwd, start_new_session=True)
 
@@ -144,7 +196,8 @@ class Proc:
     def running(self):
         return self.p.poll() is None
 
-    def stop(self, timeout=5):
+    def stop(self, timeout=None):
+        timeout = self.stop_timeout if timeout is None else timeout
         if self.running():
             os.killpg(self.p.pid, signal.SIGINT)
             try:
@@ -218,9 +271,10 @@ def update_range(args, build_dir, logdir, lo, hi, attempt):
         if not p.running():
             log(f"  {name} exited early, see {p.path}")
     finally:
-        # Give the last boards a moment to report their status to the updater before it stops.
-        time.sleep(2)
-        p.stop()
+        with NoInterrupt():
+            # Give the last boards a moment to report their status to the updater before it stops.
+            time.sleep(2)
+            p.stop()
     failed = ids - updated - unreachable
     return updated, failed, unreachable
 
@@ -301,7 +355,9 @@ def start_natives(info, build_dir, logdir):
         exe = build_dir / f"{f['id']}-{f['federate']}"
         if not exe.exists():
             raise SystemExit(f"native federate {exe} not found")
-        procs.append(Proc(f"{f['ip']}-native", [str(exe.resolve())], logdir, cwd=logdir))
+        # SIGINT requests the shutdown of the federation (lf_main_posix.c): give it time to end and upload.
+        procs.append(Proc(f"{f['ip']}-native", [str(exe.resolve())], logdir, cwd=logdir,
+                          stop_timeout=REMOTE_STOP_TIMEOUT_S + 15))
         log(f"  started native federate {f['federate']} ({exe.name})")
     return procs
 
@@ -359,6 +415,7 @@ def run_one(args, build_dir, batch_log):
     staging = logdir / "firmware"
     stage_firmware(build_dir, staging, placement)
 
+    natives = []
     procs = [Proc("metrics-collector", [args.collector, "-build", str(build_dir.resolve()), "-results",
                                         str(Path(args.results).resolve())], logdir)]
     if args.log_collector:
@@ -369,7 +426,8 @@ def run_one(args, build_dir, batch_log):
             (res / "placement.json").write_text(placement_json)
         else:
             status["notes"].append("results directory unknown: placement.json only in the log directory")
-        procs += start_natives(info, build_dir, logdir)
+        natives = start_natives(info, build_dir, logdir)
+        procs += natives
         t_update = time.monotonic()
         failed, unreachable = update_boards(args, staging, logdir, ids, status)
         shutil.rmtree(staging, ignore_errors=True)
@@ -396,11 +454,66 @@ def run_one(args, build_dir, batch_log):
         m = re.findall(r"(\d+)/(\d+) federates uploaded, waiting for (.*)", collector.text())
         if not complete and m:
             status["waiting_for"] = m[-1][2]
+    except KeyboardInterrupt:
+        status["result"] = "stopped"
+        status["run_s"] = round(time.monotonic() - t_update) if "update_s" in status else None
+        log("  Ctrl-C: stopping the federation (Ctrl-C again to stop waiting for the boards)")
+        ips = [f["ip"] for f in feds]
+        send_stop(ips)
+        with NoInterrupt():
+            for p in natives:
+                p.stop()  # SIGINT, then waits until the native federate has shut down and uploaded
+        try:
+            back = stop_until_back(ips, ids, time.monotonic() + REMOTE_STOP_TIMEOUT_S + 60)
+            time.sleep(2)  # the last uploads reach the collector
+        except KeyboardInterrupt:
+            back = ids - linc_alive(ids, rounds=1)
+            status["notes"].append("stopped waiting for the boards (second Ctrl-C)")
+        status["not_back_in_linc"] = sorted(back)
+        if back:
+            log(f"  not back in linc: {fmt_ids(back)}; to send the stop again: "
+                f"./run_benchmarks.py --stop {shlex.quote(str(build_dir))}")
     finally:
-        for p in reversed(procs):
-            p.stop()
+        with NoInterrupt():
+            for p in reversed(procs):
+                p.stop()
+    if status.get("result") == "stopped":
+        finish(status, logdir, batch_log, "stopped with Ctrl-C")
+        raise KeyboardInterrupt
     stop = bool(status.get("unreachable") or status.get("not_back_in_linc"))
     return finish(status, logdir, batch_log, "", stop)
+
+
+def stop_builds(builds, repeat_s):
+    """--stop: stops the federations of these builds, wherever they were started (stop packet to the boards, SIGINT
+    to the native federates of the build on this host). The stop is repeated every 2 s for repeat_s seconds, for
+    boards that are still booting (the boards of the build are not known here: placement is up to the runner)."""
+    ips = []
+    for b in builds:
+        info = json.loads((b / "build.json").read_text())
+        build_ips = [f["ip"] for f in info["federates"] if f.get("platform", "zephyr") == "zephyr"]
+        ips += build_ips
+        log(f"{info['name']}: stop to {len(build_ips)} board(s)")
+        send_stop(build_ips)
+        for f in info["federates"]:
+            if f.get("platform") == "native":
+                exe = str((b / f"{f['id']}-{f['federate']}").resolve())
+                if subprocess.run(["pkill", "-INT", "-x", "-f", exe]).returncode == 0:
+                    log(f"  SIGINT to native federate {f['federate']}")
+    end = time.monotonic() + repeat_s
+    try:
+        while time.monotonic() < end:
+            time.sleep(2)
+            send_stop(ips, rounds=1)
+    except KeyboardInterrupt:
+        pass
+    log(f"the boards reboot into linc after their upload, at the latest {REMOTE_STOP_TIMEOUT_S} s after their stop")
+
+
+def running_updaters():
+    """linc-updater processes of anyone (e.g. left over by an interrupted run): they keep TFTP port 69."""
+    out = subprocess.run(["pgrep", "-a", "-x", "linc-updater"], capture_output=True, text=True).stdout
+    return [line for line in out.splitlines() if line.strip()]
 
 
 def finish(status, logdir, batch_log, reason, stop=True):
@@ -444,9 +557,18 @@ def main():
                     help="controller ids never used, e.g. 14-16,101 (default 14-16: the DLAN boards)")
     ap.add_argument("--spare-wait", type=float, default=30,
                     help="seconds to wait for the preferred board of a free federate before using a spare")
+    ap.add_argument("--stop", action="store_true",
+                    help="only stop the running federations of these builds (Ctrl-C of a run does the same)")
+    ap.add_argument("--stop-repeat", type=float, default=30,
+                    help="with --stop: seconds to repeat the stop, for boards that are still booting (default 30)")
     ap.add_argument("--keep-going", action="store_true",
                     help="continue with the next build when a board is missing (default: stop the batch)")
     args = ap.parse_args()
+    if args.stop:
+        for b in args.builds:
+            if not (b / "build.json").exists():
+                ap.error(f"{b} has no build.json")
+        return stop_builds(args.builds, args.stop_repeat)
     if args.updater_arg is None:
         args.updater_arg = UPDATER_ARGS
     for t in (args.collector, args.log_collector, args.updater, args.private_key):
@@ -464,11 +586,19 @@ def main():
         if missing := [i for i in zephyr_ids(info) if not (b / f"{i}.bin").exists()]:
             ap.error(f"{b} has no binaries for ids {fmt_ids(missing)}")
 
+    if updaters := running_updaters():
+        ap.error("linc-updater is still running (it holds TFTP port 69), stop it with "
+                 "`sudo pkill -INT -x linc-updater`:\n  " + "\n  ".join(updaters))
+
     Path(args.logs).mkdir(parents=True, exist_ok=True)
     batch_log = Path(args.logs) / f"batch-{datetime.now():%Y%m%dT%H%M%S}.log"
     log(f"{len(args.builds)} build(s); summary in {batch_log}")
     for i, b in enumerate(args.builds):
-        ok = run_one(args, b, batch_log)
+        try:
+            ok = run_one(args, b, batch_log)
+        except KeyboardInterrupt:
+            log(f"batch stopped; not run: {' '.join(str(x) for x in args.builds[i + 1:]) or '-'}")
+            sys.exit(130)
         if not ok and not args.keep_going and i + 1 < len(args.builds):
             log(f"stopping the batch (boards missing); remaining: {' '.join(str(x) for x in args.builds[i + 1:])}")
             sys.exit(1)

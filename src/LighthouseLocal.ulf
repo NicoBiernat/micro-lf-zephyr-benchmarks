@@ -60,9 +60,11 @@ federated reactor(
 
 // Keeps the time: the clock-sync grandmaster, connected to every node, but it shows nothing.
 reactor Conductor {
+    physical action remote_stop // an external stop request (src/remote_stop.h)
     output sync_out: void // only connected to the nodes, never set
 
-    reaction(startup) {=
+    reaction(startup) -> remote_stop {=
+        remote_stop_register((Action *)remote_stop); // see src/remote_stop.h
         record_startup(env); // federation startup time, see lf_main.c
         printf("LighthouseLocal: conductor (clock-sync grandmaster)\n");
     =}
@@ -70,6 +72,10 @@ reactor Conductor {
     reaction(shutdown) {=
         record_shutdown(env); // federation shutdown time, see lf_main.c
         printf("LighthouseLocal: conductor shutdown\n");
+    =}
+
+    reaction(remote_stop) {=
+        remote_stop_reaction(env); // requests the shutdown of the federation
     =}
 }
 
@@ -83,6 +89,7 @@ reactor Node(
     late_threshold: time = 10ms,
     late_hold: time = 200ms
 ) {
+    physical action remote_stop // an external stop request (src/remote_stop.h)
     preamble {=
         #include "lamps.h"
         #include "lighthouse_windows.h"
@@ -96,7 +103,8 @@ reactor Node(
     state late_until: instant_t = 0 // logical time until which the late indicator is shown
     state late: int = 0 // number of frames that started with a lag above late_threshold
 
-    reaction(startup) {=
+    reaction(startup) -> remote_stop {=
+        remote_stop_register((Action *)remote_stop); // see src/remote_stop.h
         record_startup(env); // federation startup time, see lf_main.c
         if (lamps_init(lh_num_lamps(node_id())) < 0) {
             printf("Node #%d: lamp SPI not ready\n", self->bank_index);
@@ -127,5 +135,9 @@ reactor Node(
         record_shutdown(env); // federation shutdown time, see lf_main.c
         lamps_set_all(0, 0, 0);
         printf("Node #%d shutdown (%d late frames)\n", self->bank_index, self->late);
+    =}
+
+    reaction(remote_stop) {=
+        remote_stop_reaction(env); // requests the shutdown of the federation
     =}
 }

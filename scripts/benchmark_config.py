@@ -562,8 +562,9 @@ def kconfig(args):
             f"CONFIG_POSIX_THREAD_THREADS_MAX={p + 2}",
             f"CONFIG_MAX_PTHREAD_MUTEX_COUNT={p + 4}",
             f"CONFIG_MAX_PTHREAD_COND_COUNT={p + 4}",
-            f"CONFIG_NET_MAX_CONTEXTS={2 * p + 4}",  # listening + accepted socket per channel, upload, spare
-            f"CONFIG_NET_MAX_CONN={2 * p + 6}",
+            # listening + accepted socket per channel, upload, remote stop listener (lf_main.c), spare
+            f"CONFIG_NET_MAX_CONTEXTS={2 * p + 5}",
+            f"CONFIG_NET_MAX_CONN={2 * p + 7}",
             # File descriptors: a server channel holds 4 (listening socket, accepted socket, both ends of its
             # "send_failed" socketpair), a client channel 3. Plus stdin/stdout/stderr (POSIX_DEVICE_IO), 2 eventfds,
             # the CoAP server socket, the sockets service, the upload socket and spare. With 2 per channel, the

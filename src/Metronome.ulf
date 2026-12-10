@@ -31,7 +31,6 @@
  * The run ends when the first beat federate has N_MEASUREMENTS beats (stop_when_done = true) or at the timeout
  * (`timeout`, below the board watchdog of 900 s minus the startup).
  */
-
 preamble {=
     // benchmark.h provides new_measurement() and print_measurements() (implemented in lf_main.c)
     #include "benchmark.h"
@@ -80,13 +79,15 @@ reactor Conductor(
     beats_per_bar: int = 4,
     print: bool = false
 ) {
+    physical action remote_stop // an external stop request (src/remote_stop.h)
     // only connected from the conductor to the beats, never set
     output sync_out: void
     timer beat(warmup, period)
 
     state count: int = 0
 
-    reaction(startup) {=
+    reaction(startup) -> remote_stop {=
+        remote_stop_register((Action *)remote_stop); // see src/remote_stop.h
         record_startup(env); // federation startup time, see lf_main.c
         printf("Metronome: conductor (clock-sync grandmaster, does not play)\n");
     =}
@@ -101,6 +102,10 @@ reactor Conductor(
     reaction(shutdown) {=
         record_shutdown(env); // federation shutdown time, see lf_main.c
         printf("Metronome: conductor shutdown\n");
+    =}
+
+    reaction(remote_stop) {=
+        remote_stop_reaction(env); // requests the shutdown of the federation
     =}
 }
 
@@ -122,6 +127,7 @@ reactor Beat(
     lamps: bool = false,
     stop_when_done: bool = true
 ) {
+    physical action remote_stop // an external stop request (src/remote_stop.h)
     preamble{=
         #include <zephyr/kernel.h>
         #include <zephyr/drivers/gpio.h>
@@ -152,7 +158,8 @@ reactor Beat(
 
     state count: int = 0
     
-    reaction(startup) {=
+    reaction(startup) -> remote_stop {=
+        remote_stop_register((Action *)remote_stop); // see src/remote_stop.h
         record_startup(env); // federation startup time, see lf_main.c
 
         if (!device_is_ready(metronome_led.port) || !device_is_ready(metronome_gpio)) {
@@ -214,5 +221,9 @@ reactor Beat(
             lamps_set(false, false);
         }
         printf("Metronome: %d beats\n", self->count);
+    =}
+
+    reaction(remote_stop) {=
+        remote_stop_reaction(env); // requests the shutdown of the federation
     =}
 }

@@ -64,11 +64,13 @@ federated reactor(
 }
 
 reactor Forwarder(bank_index: int = 0) {
+    physical action remote_stop // an external stop request (src/remote_stop.h)
     input in: instant_t
     output out: instant_t
     input sync: void // dummy star from srcdst, see the header comment
 
-    reaction(startup) {=
+    reaction(startup) -> remote_stop {=
+        remote_stop_register((Action *)remote_stop); // see src/remote_stop.h
         record_startup(env); // federation startup time, see lf_main.c
         printf("Forwarder #%d startup\n", self->bank_index);
     =}
@@ -84,18 +86,24 @@ reactor Forwarder(bank_index: int = 0) {
         record_shutdown(env); // federation shutdown time, see lf_main.c
         printf("Forwarder #%d shutdown\n", self->bank_index);
     =}
+
+    reaction(remote_stop) {=
+        remote_stop_reaction(env); // requests the shutdown of the federation
+    =}
 }
 
 // Source and Destination in one reactor/federate such that it can correctly measure the latency
 // (otherwise the physical clocks of source and destination might differ)
 reactor SourceAndDestination(warmup: time = 0s, period: time = 50ms) {
+    physical action remote_stop // an external stop request (src/remote_stop.h)
     timer send(warmup, period)
 
     output out: instant_t
     input in: instant_t
     output sync_out: void // dummy star to all forwarders, never set
 
-    reaction(startup) {=
+    reaction(startup) -> remote_stop {=
+        remote_stop_register((Action *)remote_stop); // see src/remote_stop.h
         record_startup(env); // federation startup time, see lf_main.c
         printf("LatencyChain: startup, period %lld ms\n", (long long)(self->period / 1000000LL));
     =}
@@ -117,5 +125,9 @@ reactor SourceAndDestination(warmup: time = 0s, period: time = 50ms) {
     reaction(shutdown) {=
         record_shutdown(env); // federation shutdown time, see lf_main.c
         printf("SourceAndDestination shutdown\n");
+    =}
+
+    reaction(remote_stop) {=
+        remote_stop_reaction(env); // requests the shutdown of the federation
     =}
 }

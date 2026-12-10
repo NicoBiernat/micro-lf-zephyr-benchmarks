@@ -190,7 +190,16 @@ To run several builds one after the other, use `scripts/run_benchmarks.py` on th
 ```sh
 ./run_benchmarks.py builds/T1.3-Star-*   # metrics-collector, log-collector, linc-updater and the key next to it; see --help
 ./run_benchmarks.py --exclude 14-16,101 builds/...   # never use board .101 (a dead board is replaced anyway)
+./run_benchmarks.py --stop builds/<name>   # stop a federation of this build that is still running (repeated for 30 s)
 ```
+
+Remote stop: every federate reactor has a physical action `remote_stop` (see `src/remote_stop.h`).
+Ctrl-C in `run_benchmarks.py` (or `--stop`) sends a UDP packet to port 7777 of every board and SIGINT to the native
+federates. A running federate then requests the shutdown of the federation, so the measurements up to then are
+still uploaded; a board that has not started yet reboots into linc right away, and a board whose shutdown does not
+finish within 15 s reboots, too. Boards that are still being updated do not get the stop: send it again once they
+run (or cancel their update). New programs need the action, its registration in the startup reaction and
+`reaction(remote_stop)` in every federate reactor (the snippet is in `src/remote_stop.h`).
 
 Build options that are not literals in the source:
 - `logging=WARN` sets the LF log level (it replaces `@logging`). `logging=OFF` also silences the boards completely:

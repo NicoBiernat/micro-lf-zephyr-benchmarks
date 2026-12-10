@@ -127,6 +127,7 @@ reactor Lamps(delay: time = 100ms) {
 }
 
 reactor Forwarder(bank_index: int = 0, delay: time = 100ms) {
+    physical action remote_stop // an external stop request (src/remote_stop.h)
     input in: light_t
     input sync: void // dummy star from srcdst (clock sync), never set
     output out: light_t
@@ -135,7 +136,8 @@ reactor Forwarder(bank_index: int = 0, delay: time = 100ms) {
     in -> lamps.in
     lamps.out -> out
 
-    reaction(startup) {=
+    reaction(startup) -> remote_stop {=
+        remote_stop_register((Action *)remote_stop); // see src/remote_stop.h
         record_startup(env); // federation startup time, see lf_main.c
         printf("Forwarder #%d startup\n", self->bank_index);
     =}
@@ -150,12 +152,17 @@ reactor Forwarder(bank_index: int = 0, delay: time = 100ms) {
         record_shutdown(env); // federation shutdown time, see lf_main.c
         printf("Forwarder #%d shutdown\n", self->bank_index);
     =}
+
+    reaction(remote_stop) {=
+        remote_stop_reaction(env); // requests the shutdown of the federation
+    =}
 }
 
 // Source and Destination in one reactor/federate such that it can correctly measure the latency
 // (otherwise the physical clocks of source and destination might differ). It has no lamps, so it can run on the
 // server: the light starts on the lamps of fwds[0].
 reactor SourceAndDestination(warmup: time = 0s, period: time = 2700ms, stop_when_done: bool = true) {
+    physical action remote_stop // an external stop request (src/remote_stop.h)
     preamble {=
         // A random fully saturated color (random hue), so that every light is clearly visible.
         static light_t random_light(void) {
@@ -177,7 +184,8 @@ reactor SourceAndDestination(warmup: time = 0s, period: time = 2700ms, stop_when
     output sync_out: void // dummy star to all forwarders, never set
     input in: light_t
 
-    reaction(startup) {=
+    reaction(startup) -> remote_stop {=
+        remote_stop_register((Action *)remote_stop); // see src/remote_stop.h
         record_startup(env); // federation startup time, see lf_main.c
         printf("RunningLight: startup, period %lld ms\n", (long long)(self->period / 1000000LL));
     =}
@@ -201,5 +209,9 @@ reactor SourceAndDestination(warmup: time = 0s, period: time = 2700ms, stop_when
     reaction(shutdown) {=
         record_shutdown(env); // federation shutdown time, see lf_main.c
         printf("SourceAndDestination shutdown\n");
+    =}
+
+    reaction(remote_stop) {=
+        remote_stop_reaction(env); // requests the shutdown of the federation
     =}
 }
