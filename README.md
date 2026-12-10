@@ -214,7 +214,9 @@ run (or cancel their update). New programs need the action, its registration in 
 
 Build options that are not literals in the source:
 - `logging=WARN` sets the LF log level (it replaces `@logging`). `logging=OFF` also silences the boards completely:
-  no network or UART log, `printf` compiled out.
+  no network or UART log, `printf` compiled out, and (since 2026-12-10) the log subsystem, `printk`/console, thread
+  analyzer, coredump and the pool-usage tracking left out of the firmware (≈ 15 KB less RAM per federate; the
+  uploaded runtime record is unchanged).
 - `clock_sync_period=2s` sets the clock-sync period of every federate.
 - `coap_send_queue=1` sets the CoAP send queue (default 4).
 - `coap_stats=true` compiles in the per-channel CoAP diagnostics (≈ 130 B RAM per channel, default off; on in the

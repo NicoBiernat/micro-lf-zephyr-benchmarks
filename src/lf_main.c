@@ -27,8 +27,10 @@
 #include <zephyr/fatal_types.h>
 
 #include <zephyr/logging/log.h>
+#if defined(CONFIG_LOG_BACKEND_NET) // not with logging=OFF (no log subsystem, see scripts/benchmark_config.py)
 #include <zephyr/logging/log_backend.h>
 #include <zephyr/logging/log_backend_net.h>
+#endif
 
 #include "lf_start.h"
 #include "reactor-uc/clock_synchronization.h"
@@ -101,11 +103,11 @@ static int init(void);
 #include <zephyr/debug/thread_analyzer.h>
 #endif
 
-#if defined(CONFIG_NET_STATISTICS_USER_API)
+#if defined(CONFIG_NET_STATISTICS_USER_API) && !defined(BENCHMARK_QUIET)
 #include <zephyr/net/net_stats.h>
 #include <zephyr/net/net_pkt.h>
 
-// Network diagnostics after the run (see prj.conf): did the stack drop packets, and did a packet or buffer pool run
+// Network diagnostics after the run (printed only, so not with logging=OFF) (see prj.conf): did the stack drop packets, and did a packet or buffer pool run
 // empty? Compare `sent` of one federate with `recv` of its peers to see frames lost on the way.
 static void print_net_diagnostics(void) {
     struct net_stats st;
@@ -362,7 +364,7 @@ int main(void) {
 #if NET_MONITOR_PERIOD_MS > 0 && defined(CLKMON)
     clkmon_print("end"); // whole run (from main() to the shutdown), in case periodic lines were dropped by the log
 #endif
-#if defined(CONFIG_NET_STATISTICS_USER_API)
+#if defined(CONFIG_NET_STATISTICS_USER_API) && !defined(BENCHMARK_QUIET)
     print_net_diagnostics(); // before the upload, which adds its own traffic
 #endif
 #if defined(CONFIG_THREAD_ANALYZER)
@@ -506,6 +508,7 @@ static int init_network(uint8_t id, const uint8_t ip[4]) {
     return 0;
 }
 
+#if defined(CONFIG_LOG_BACKEND_NET)
 static int __attribute__((unused)) init_net_logging() {
     // printf("Starting network logging backend\n");
 
@@ -523,6 +526,7 @@ static int __attribute__((unused)) init_net_logging() {
     // printf("Log backend active after start: %s\n", log_backend_is_active(net_backend) ? "true":"false");
     return 0;
 }
+#endif
 
 static uint8_t own_id = 0;
 
@@ -566,7 +570,7 @@ static int init(void) {
         return ret;
     }
 
-#if !defined(BENCHMARK_QUIET) // logging=OFF: no network logs (and no UART backend, see the Kconfig overlay)
+#if defined(CONFIG_LOG_BACKEND_NET) && !defined(BENCHMARK_QUIET) // logging=OFF: no log subsystem at all
     ret = init_net_logging();
     if (ret < 0) {
         return ret;
