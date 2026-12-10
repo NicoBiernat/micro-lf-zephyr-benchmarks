@@ -181,6 +181,8 @@ def federate_table(run, threshold_ns):
     t = t.fillna({"measurements": 0, "steady_measurements": 0})
     t = t.assign(**stats_us(steady["latency"], "latency"), **stats_us(steady["lag"], "lag"))
     t["tardy_count"] = run.tardy
+    if run.has_tardy_flags:
+        t["tardy_steady"] = run.steady_tardy()
     t["clock_rounds"] = run.clock_rounds
     t["grandmaster"] = t.index.isin(run.grandmasters)
     t["hops"] = clocksync.hops(run)
@@ -208,6 +210,20 @@ def federate_table(run, threshold_ns):
     return t.reset_index()
 
 
+def tardy_summary(run):
+    """Late inputs of the non-special federates per measurement (late inputs of the special federate, e.g. replies of
+    a fan-in, are in fan_in). With the per-measurement flags (firmware since 2026-12-10), only the steady measurements
+    count, the same window as the latencies; older runs only have the count over the whole run, including the warm-up
+    and the shutdown."""
+    if run.has_tardy_flags:
+        w = run.steady[run.steady["id"] != run.special_id]
+        steady = int(w["tardy"].sum())
+        return {"tardy_steady": steady, "tardy_fraction": steady / (len(w) or 1), "tardy_window": "steady"}
+    return {"tardy_steady": np.nan,
+            "tardy_fraction": run.tardy[run.tardy.index != run.special_id].sum() / (len(run.workers) or 1),
+            "tardy_window": "whole run"}
+
+
 def run_summary(run, threshold_ns):
     """One row per run, the input of the sweeps."""
     main = main_metric(run)
@@ -231,9 +247,7 @@ def run_summary(run, threshold_ns):
         **stats_us(run.steady["lag"], "lag"),
         "lag_trend_us_per_s": lag_trend(run),
         "tardy_total": int(run.tardy.sum()),
-        # late inputs of the non-special federates per measurement; the count covers the whole run, including the
-        # warm-up (late inputs of the special federate, e.g. replies of a fan-in, are in fan_in)
-        "tardy_fraction": run.tardy[run.tardy.index != run.special_id].sum() / (len(run.workers) or 1),
+        **tardy_summary(run),
         **stats_us(spread.loc[spread["steady"], "spread"] if spread is not None else pd.Series(dtype=float),
                    "spread"),
         **stats_us(rounds["error_bound"], "clock_error"),

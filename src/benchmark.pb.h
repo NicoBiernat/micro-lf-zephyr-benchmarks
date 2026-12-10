@@ -87,6 +87,9 @@ typedef struct _lfbench_Upload {
     lfbench_Shutdown shutdown;
     bool has_runtime;
     lfbench_Runtime runtime;
+    /* Per measurement (same number as logical): the input that produced it was tardy (since 2026-12-10; older
+ firmware sends no flags). */
+    pb_callback_t tardy;
 } lfbench_Upload;
 
 
@@ -95,13 +98,13 @@ extern "C" {
 #endif
 
 /* Initializer values for message structs */
-#define lfbench_Upload_init_default              {0, {{NULL}, NULL}, {{NULL}, NULL}, {{NULL}, NULL}, 0, {{NULL}, NULL}, 0, {{NULL}, NULL}, false, lfbench_Startup_init_default, false, lfbench_Shutdown_init_default, false, lfbench_Runtime_init_default}
+#define lfbench_Upload_init_default              {0, {{NULL}, NULL}, {{NULL}, NULL}, {{NULL}, NULL}, 0, {{NULL}, NULL}, 0, {{NULL}, NULL}, false, lfbench_Startup_init_default, false, lfbench_Shutdown_init_default, false, lfbench_Runtime_init_default, {{NULL}, NULL}}
 #define lfbench_ClockSyncRound_init_default      {0, 0, 0, 0, 0, 0, 0, 0, 0}
 #define lfbench_Startup_init_default             {0, 0, 0, 0}
 #define lfbench_Shutdown_init_default            {0, 0, 0, 0, false, lfbench_ShutdownRequest_init_default}
 #define lfbench_ShutdownRequest_init_default     {0, 0, 0}
 #define lfbench_Runtime_init_default             {0, {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0}, 0, {0, 0, 0}, 0, 0, {0, 0, 0, 0, 0, 0, 0, 0, 0}, 0, {0, 0, 0, 0, 0, 0, 0, 0, 0}, 0, {0, 0, 0, 0, 0, 0, 0, 0, 0, 0}, 0, {0, 0, 0, 0, 0, 0, 0}}
-#define lfbench_Upload_init_zero                 {0, {{NULL}, NULL}, {{NULL}, NULL}, {{NULL}, NULL}, 0, {{NULL}, NULL}, 0, {{NULL}, NULL}, false, lfbench_Startup_init_zero, false, lfbench_Shutdown_init_zero, false, lfbench_Runtime_init_zero}
+#define lfbench_Upload_init_zero                 {0, {{NULL}, NULL}, {{NULL}, NULL}, {{NULL}, NULL}, 0, {{NULL}, NULL}, 0, {{NULL}, NULL}, false, lfbench_Startup_init_zero, false, lfbench_Shutdown_init_zero, false, lfbench_Runtime_init_zero, {{NULL}, NULL}}
 #define lfbench_ClockSyncRound_init_zero         {0, 0, 0, 0, 0, 0, 0, 0, 0}
 #define lfbench_Startup_init_zero                {0, 0, 0, 0}
 #define lfbench_Shutdown_init_zero               {0, 0, 0, 0, false, lfbench_ShutdownRequest_init_zero}
@@ -148,6 +151,7 @@ extern "C" {
 #define lfbench_Upload_startup_tag               9
 #define lfbench_Upload_shutdown_tag              10
 #define lfbench_Upload_runtime_tag               11
+#define lfbench_Upload_tardy_tag                 12
 
 /* Struct field encoding specification for nanopb */
 #define lfbench_Upload_FIELDLIST(X, a) \
@@ -161,7 +165,8 @@ X(a, STATIC,   SINGULAR, UINT32,   clock_sync_total,   7) \
 X(a, CALLBACK, REPEATED, MESSAGE,  clock_sync,        8) \
 X(a, STATIC,   OPTIONAL, MESSAGE,  startup,           9) \
 X(a, STATIC,   OPTIONAL, MESSAGE,  shutdown,         10) \
-X(a, STATIC,   OPTIONAL, MESSAGE,  runtime,          11)
+X(a, STATIC,   OPTIONAL, MESSAGE,  runtime,          11) \
+X(a, CALLBACK, REPEATED, BOOL,     tardy,            12)
 #define lfbench_Upload_CALLBACK pb_default_field_callback
 #define lfbench_Upload_DEFAULT NULL
 #define lfbench_Upload_clock_sync_MSGTYPE lfbench_ClockSyncRound

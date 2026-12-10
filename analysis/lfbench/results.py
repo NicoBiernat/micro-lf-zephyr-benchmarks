@@ -85,6 +85,16 @@ class Run:
         return self.measurements[self.measurements["steady"]]
 
     @property
+    def has_tardy_flags(self):
+        """Every measurement says whether its input was tardy (firmware since 2026-12-10). Then the tardy inputs are
+        counted over the same window as the latencies (steady) instead of the whole run (tardy)."""
+        return len(self.measurements) > 0 and bool(self.measurements["tardy"].notna().all())
+
+    def steady_tardy(self):
+        """id -> tardy measurements after the warm-up and before the cool-down (only with has_tardy_flags)."""
+        return self.steady.groupby("id")["tardy"].sum().astype("int64")
+
+    @property
     def missing_ids(self):
         """Expected federates without any result file (they did not upload, e.g. because they crashed)."""
         return sorted(set(self.expected_ids or []) - set(self.ids))
@@ -137,7 +147,7 @@ def load_run(path, overrides, warmup_s):
     bench = configured(bench, meta)
 
     measurements = _concat({i: _read_measurements(f) for i, f in files.get("", {}).items()},
-                           ["id", *MEASUREMENT_COLUMNS])
+                           ["id", *MEASUREMENT_COLUMNS, "tardy"])
     clock_files = {i: _read_csv(f) for i, f in files.get("clocksync", {}).items()}
     clock_rounds = pd.Series({i: int(df["rounds_total"].iloc[0]) for i, df in clock_files.items() if len(df)},
                              dtype="int64")
@@ -240,7 +250,12 @@ def _int64(column):
 
 
 def _read_measurements(path):
-    return _read_csv(path)[MEASUREMENT_COLUMNS].apply(_int64)
+    """The measurements with the column tardy: 0/1 per measurement (collector since 2026-12-10), <NA> for runs whose
+    firmware did not send the flags."""
+    df = _read_csv(path)
+    out = df[MEASUREMENT_COLUMNS].apply(_int64)
+    out["tardy"] = _int64(df["tardy"]) if "tardy" in df else pd.Series(pd.NA, index=df.index, dtype="Int64")
+    return out
 
 
 def _clock_rounds(df):

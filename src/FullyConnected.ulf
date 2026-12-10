@@ -127,7 +127,8 @@ reactor Worker(bank_index: int = 0, n_workers: int = 2, warmup: time = 0s, perio
             // Without a tardy handler, a late message is processed here at a later tag than intended
             // (often at the same time, one microstep later).
             tag_t intended = in[i]->super.intended_tag;
-            if (lf_tag_compare(intended, tag) != 0) new_tardy(logical, intended.time);
+            bool tardy = lf_tag_compare(intended, tag) != 0;
+            if (tardy) new_tardy(logical, intended.time);
 
             msg_t msg = in[i]->value;
             if (msg.is_ping) {
@@ -136,9 +137,9 @@ reactor Worker(bank_index: int = 0, n_workers: int = 2, warmup: time = 0s, perio
             } else if (self->to_all) {
                 // Pongs of an older round are ignored (that round is already counted as incomplete).
                 if (msg.sent == self->round_sent && ++self->pongs == self->n_workers - 1) {
-                    new_measurement(logical, physical, msg.sent); // latency = round completion time
+                    new_measurement(logical, physical, msg.sent, tardy); // round completion time (tardy: its last pong)
                 }
-            } else if (!new_measurement(logical, physical, msg.sent)) { // latency = round-trip time
+            } else if (!new_measurement(logical, physical, msg.sent, tardy)) { // latency = round-trip time
                 printf("Worker #%d: benchmark done\n", self->bank_index);
                 record_shutdown_request(env);
                 env->request_shutdown(env, 0);

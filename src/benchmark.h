@@ -10,7 +10,9 @@
 
 void send_measurements(void);
 
-bool new_measurement(instant_t logical_time, instant_t physical_time, instant_t physical_time_at_start);
+// Records one measurement. tardy: the input that produced it was tardy (the same check as for new_tardy), so the
+// analysis can count the tardy inputs in the same time window as the latencies. Programs that never check pass false.
+bool new_measurement(instant_t logical_time, instant_t physical_time, instant_t physical_time_at_start, bool tardy);
 void print_measurements();
 
 // Call directly before lf_start().
@@ -36,9 +38,11 @@ void record_shutdown_request(Environment *env);
 // The stored tardiness (logical time - intended time) is therefore often 0; the count is what matters.
 // Every call is counted. The tardiness (logical time - intended time) of the first N_TARDY calls is stored.
 // The count and the stored tardiness values are uploaded together with the measurements (also if the count is 0).
+// Inputs that produce a measurement are also flagged in it (new_measurement's tardy), which is what the analysis
+// counts; the total here also covers tardy inputs without a measurement (e.g. a late ping in FullyConnected).
 // N_TARDY costs 8 bytes of RAM per entry; override it with a compile definition (e.g. -DN_TARDY=0) if RAM is tight.
 #ifndef N_TARDY
-#define N_TARDY 256
+#define N_TARDY 64
 #endif
 void new_tardy(instant_t logical_time, instant_t intended_time);
 

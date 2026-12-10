@@ -5,6 +5,7 @@ lfbench.Upload.logical      type:FT_CALLBACK
 lfbench.Upload.physical     type:FT_CALLBACK
 lfbench.Upload.latency      type:FT_CALLBACK
 lfbench.Upload.tardiness    type:FT_CALLBACK
+lfbench.Upload.tardy        type:FT_CALLBACK
 lfbench.Upload.clock_sync   type:FT_CALLBACK
 # The runtime record has fixed sizes (benchmark_platform.h checks them against RUNTIME_RECORD_* and THREAD_GROUPS).
 lfbench.Runtime.events      max_count:12

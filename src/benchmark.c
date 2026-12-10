@@ -1,7 +1,7 @@
 // benchmark: platform-independent part (measurements, startup/shutdown/tardy/clock-sync records, runtime record).
 // The platform part (clock, CPU statistics, upload) is in benchmark_zephyr.c and benchmark_posix.c, the interface
 // between them in benchmark_platform.h.
-// memory usage: 3 * 8 bytes * N_MEASUREMENTS (= 24KiB for 1000 measurements)
+// memory usage: (3 * 8 + 1) bytes * N_MEASUREMENTS (= 25 KB for 1000 measurements)
 // The lag is not stored, it is computed in post-processing: lag = physical - logical.
 #include <string.h>
 
@@ -17,15 +17,19 @@
 static instant_t logical[N_MEASUREMENTS];
 static instant_t physical[N_MEASUREMENTS];
 static interval_t latencies[N_MEASUREMENTS];
+// Per measurement: was the input that produced it tardy? One byte each (0 or 1), uploaded as a packed repeated bool,
+// whose encoding is exactly these bytes.
+static bool tardy_flags[N_MEASUREMENTS];
 static size_t measurement_index = 0;
 
-bool new_measurement(instant_t logical_time, instant_t physical_time, instant_t physical_time_at_start) {
+bool new_measurement(instant_t logical_time, instant_t physical_time, instant_t physical_time_at_start, bool tardy) {
     if (measurement_index >= N_MEASUREMENTS) {
         return false;
     }
     logical[measurement_index] = logical_time;
     physical[measurement_index] = physical_time;
     latencies[measurement_index] = physical_time - physical_time_at_start;
+    tardy_flags[measurement_index] = tardy;
     measurement_index++;
 
     return measurement_index < N_MEASUREMENTS;
@@ -410,6 +414,16 @@ static bool encode_sint64_array(pb_ostream_t *stream, const pb_field_iter_t *fie
     return encode_packed_int64(stream, field, (const Int64Array *)*arg, false);
 }
 
+/** Packed repeated bool: every value is a one-byte varint (0 or 1), so the field is the array of bytes itself. */
+static bool encode_tardy_flags(pb_ostream_t *stream, const pb_field_iter_t *field, void *const *arg) {
+    (void)arg;
+    if (measurement_index == 0) {
+        return true;
+    }
+    return pb_encode_tag(stream, PB_WT_STRING, field->tag) &&
+           pb_encode_string(stream, (const pb_byte_t *)tardy_flags, measurement_index);
+}
+
 /** The clock-sync records as repeated lfbench.ClockSyncRound submessages. */
 static bool encode_clock_sync(pb_ostream_t *stream, const pb_field_iter_t *field, void *const *arg) {
     const UploadSource *src = (const UploadSource *)*arg;
@@ -453,6 +467,7 @@ static void upload_source_init(UploadSource *u) {
     m->logical = (pb_callback_t){.funcs.encode = encode_sfixed64_array, .arg = &u->logical};
     m->physical = (pb_callback_t){.funcs.encode = encode_sfixed64_array, .arg = &u->physical};
     m->latency = (pb_callback_t){.funcs.encode = encode_sint64_array, .arg = &u->latency};
+    m->tardy = (pb_callback_t){.funcs.encode = encode_tardy_flags, .arg = NULL};
 
     m->tardy_total = tardy_count;
     u->tardiness = (Int64Array){tardiness, tardy_stored()};

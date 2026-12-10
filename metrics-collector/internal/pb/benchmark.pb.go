@@ -46,9 +46,12 @@ type Upload struct {
 	ClockSyncTotal uint32            `protobuf:"varint,7,opt,name=clock_sync_total,json=clockSyncTotal,proto3" json:"clock_sync_total,omitempty"`
 	ClockSync      []*ClockSyncRound `protobuf:"bytes,8,rep,name=clock_sync,json=clockSync,proto3" json:"clock_sync,omitempty"`
 	// Absent if the federate did not record them (e.g. it never ran its startup or shutdown reaction).
-	Startup       *Startup  `protobuf:"bytes,9,opt,name=startup,proto3" json:"startup,omitempty"`
-	Shutdown      *Shutdown `protobuf:"bytes,10,opt,name=shutdown,proto3" json:"shutdown,omitempty"`
-	Runtime       *Runtime  `protobuf:"bytes,11,opt,name=runtime,proto3" json:"runtime,omitempty"`
+	Startup  *Startup  `protobuf:"bytes,9,opt,name=startup,proto3" json:"startup,omitempty"`
+	Shutdown *Shutdown `protobuf:"bytes,10,opt,name=shutdown,proto3" json:"shutdown,omitempty"`
+	Runtime  *Runtime  `protobuf:"bytes,11,opt,name=runtime,proto3" json:"runtime,omitempty"`
+	// Per measurement (same number as logical): the input that produced it was tardy (since 2026-12-10; older
+	// firmware sends no flags).
+	Tardy         []bool `protobuf:"varint,12,rep,packed,name=tardy,proto3" json:"tardy,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -156,6 +159,13 @@ func (x *Upload) GetShutdown() *Shutdown {
 func (x *Upload) GetRuntime() *Runtime {
 	if x != nil {
 		return x.Runtime
+	}
+	return nil
+}
+
+func (x *Upload) GetTardy() []bool {
+	if x != nil {
+		return x.Tardy
 	}
 	return nil
 }
@@ -575,7 +585,7 @@ var File_benchmark_proto protoreflect.FileDescriptor
 
 const file_benchmark_proto_rawDesc = "" +
 	"\n" +
-	"\x0fbenchmark.proto\x12\alfbench\"\x9b\x03\n" +
+	"\x0fbenchmark.proto\x12\alfbench\"\xb1\x03\n" +
 	"\x06Upload\x12\x19\n" +
 	"\bbuild_id\x18\x01 \x01(\rR\abuildId\x12\x18\n" +
 	"\alogical\x18\x02 \x03(\x10R\alogical\x12\x1a\n" +
@@ -590,7 +600,8 @@ const file_benchmark_proto_rawDesc = "" +
 	"\astartup\x18\t \x01(\v2\x10.lfbench.StartupR\astartup\x12-\n" +
 	"\bshutdown\x18\n" +
 	" \x01(\v2\x11.lfbench.ShutdownR\bshutdown\x12*\n" +
-	"\aruntime\x18\v \x01(\v2\x10.lfbench.RuntimeR\aruntime\"\x94\x02\n" +
+	"\aruntime\x18\v \x01(\v2\x10.lfbench.RuntimeR\aruntime\x12\x14\n" +
+	"\x05tardy\x18\f \x03(\bR\x05tardy\"\x94\x02\n" +
 	"\x0eClockSyncRound\x12\x17\n" +
 	"\ahw_time\x18\x01 \x01(\x03R\x06hwTime\x12\x1f\n" +
 	"\vsynced_time\x18\x02 \x01(\x10R\n" +

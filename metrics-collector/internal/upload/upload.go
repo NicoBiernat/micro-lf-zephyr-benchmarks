@@ -35,10 +35,14 @@ func Decode(data []byte) (uint32, *records.Results, error) {
 }
 
 func measurements(u *pb.Upload) (*records.Measurements, error) {
-	m := &records.Measurements{Logical: u.GetLogical(), Physical: u.GetPhysical(), Latency: u.GetLatency()}
+	m := &records.Measurements{Logical: u.GetLogical(), Physical: u.GetPhysical(), Latency: u.GetLatency(),
+		Tardy: u.GetTardy()}
 	if len(m.Physical) != len(m.Logical) || len(m.Latency) != len(m.Logical) {
 		return nil, fmt.Errorf("%d logical times, %d physical times and %d latencies, expected the same number",
 			len(m.Logical), len(m.Physical), len(m.Latency))
+	}
+	if m.Tardy != nil && len(m.Tardy) != len(m.Logical) {
+		return nil, fmt.Errorf("%d tardy flags for %d measurements", len(m.Tardy), len(m.Logical))
 	}
 	if m.Logical == nil { // an upload without measurements still writes <id>.csv with the header
 		m.Logical, m.Physical, m.Latency = []int64{}, []int64{}, []int64{}

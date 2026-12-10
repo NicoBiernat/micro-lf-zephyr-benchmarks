@@ -169,7 +169,15 @@ After the run, every federate uploads its results as one protobuf message, `lfbe
 [proto/benchmark.proto](proto/benchmark.proto): the measurements, tardy inputs, clock-sync rounds and the startup,
 shutdown and runtime records. The firmware encodes it with the nanopb of reactor-uc (`src/benchmark.c`) straight
 from its arrays, without a copy in RAM; the metrics-collector decodes it with `google.golang.org/protobuf`
-(`metrics-collector/internal/upload`). The transports only carry the bytes:
+(`metrics-collector/internal/upload`).
+
+Tardy inputs are recorded twice: `new_tardy()` counts every one (`<id>-tardy.csv`, with the tardiness of the first
+`N_TARDY` = 64), and `new_measurement(..., tardy)` flags the measurement whose input was late (column `tardy` of
+`<id>.csv`, firmware since 2026-12-10). The analysis counts the flags in the same window as the latencies (after the
+warm-up, before the cool-down) as `tardy_steady` and `tardy_fraction`; for older runs it falls back to the count over
+the whole run (`tardy_window` in summary.csv says which).
+
+The transports only carry the bytes:
 - CoAP (default, `CONFIG_NET_TCP=n`): `POST /upload` to port 5683, in Block1 blocks of 512 bytes (RFC 7959).
 - TCP (`CONFIG_NET_TCP=y`, and the native federates): `<length: varint> <message>` to port 1235.
 

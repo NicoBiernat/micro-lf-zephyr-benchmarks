@@ -145,7 +145,7 @@ reactor Forwarder(bank_index: int = 0, delay: time = 100ms) {
     reaction(in) {=
         instant_t phy = env->get_physical_time(env);
         instant_t logic = env->get_logical_time(env);
-        new_measurement(logic, phy, in->value.sent); // latency is up to this forwarder
+        new_measurement(logic, phy, in->value.sent, false); // latency is up to this forwarder
     =}
 
     reaction(shutdown) {=
@@ -199,7 +199,7 @@ reactor SourceAndDestination(warmup: time = 0s, period: time = 2700ms, stop_when
     reaction(in) {=
         instant_t phy = env->get_physical_time(env);
         instant_t logic = env->get_logical_time(env);
-        if (!new_measurement(logic, phy, in->value.sent) && self->stop_when_done) { // latency = round-trip time
+        if (!new_measurement(logic, phy, in->value.sent, false) && self->stop_when_done) { // latency = round-trip time
             printf("RunningLight done!\n");
             record_shutdown_request(env); // see lf_main.c
             env->request_shutdown(env, 0);

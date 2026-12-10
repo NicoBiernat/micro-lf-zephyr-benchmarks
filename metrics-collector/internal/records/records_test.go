@@ -38,6 +38,16 @@ func TestSave(t *testing.T) {
 	}
 }
 
+// With tardy flags, <id>.csv has the column tardy (0/1).
+func TestMeasurementsTardyColumn(t *testing.T) {
+	m := &records.Measurements{Logical: []int64{100, 200}, Physical: []int64{90, 210}, Latency: []int64{5, 6},
+		Tardy: []bool{false, true}}
+	tab := m.Table()
+	if len(tab.Header) != 5 || tab.Header[4] != "tardy" || tab.Rows[0][4] != "0" || tab.Rows[1][4] != "1" {
+		t.Fatalf("got %q %q", tab.Header, tab.Rows)
+	}
+}
+
 // Without stored values, the counted files have one row with the total and empty cells.
 func TestCountedTablesEmpty(t *testing.T) {
 	if got := records.TardyTable(&records.Counted[int64]{}).Rows; len(got) != 1 || got[0][0] != "0" || got[0][1] != "" {

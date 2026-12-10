@@ -194,7 +194,7 @@ reactor Beat(
 
         // lag = physical - logical (stored as latency relative to the logical time of the beat)
         instant_t logical = env->get_logical_time(env);
-        if (!new_measurement(logical, physical, logical) && self->stop_when_done) {
+        if (!new_measurement(logical, physical, logical, false) && self->stop_when_done) {
             printf("Benchmark done!\n");
             record_shutdown_request(env); // see lf_main.c
             env->request_shutdown(env, 0);

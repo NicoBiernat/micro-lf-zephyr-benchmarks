@@ -47,7 +47,7 @@ int main(int argc, char **argv) {
     record_lf_start_time();
     lf_runtime_event_observed(&env, RUNTIME_EVENT_STARTUP_CONNECTED);
     fake_now = 1000000500000LL; record_startup(&env);
-    for (int i = 0; i < n; i++) new_measurement(1000000000000LL + i * 50000000LL, 1000000000000LL + i * 50000000LL + 123456 + i, 1000000000000LL + i * 50000000LL + 100000);
+    for (int i = 0; i < n; i++) new_measurement(1000000000000LL + i * 50000000LL, 1000000000000LL + i * 50000000LL + 123456 + i, 1000000000000LL + i * 50000000LL + 100000, i == 1);
     for (int i = 0; i < 5; i++) new_tardy(100 + i, 100);
     for (int i = 0; i < 200; i++) { ClockSyncRound r = {.result = i % 4, .sequence_number = i, .priority = 1, .master_neighbor_index = -1, .rtt = 200000 + i, .offset = -30000 + i, .correction = -1500}; lf_clock_sync_round_observed(&env, &r); }
     tag_now = (tag_t){1059900000000LL, 0}; fake_now = 1059900100000LL; record_shutdown_request(&env);

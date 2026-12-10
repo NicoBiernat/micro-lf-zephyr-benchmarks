@@ -115,7 +115,7 @@ reactor Node(
     reaction(frame) {=
         instant_t logical = env->get_logical_time(env);
         instant_t physical = env->get_physical_time(env);
-        new_measurement(logical, physical, logical); // lag = physical - logical (the first N_MEASUREMENTS frames)
+        new_measurement(logical, physical, logical, false); // lag = physical - logical (the first N_MEASUREMENTS frames)
 
         if (physical - logical > self->late_threshold) {
             self->late++;

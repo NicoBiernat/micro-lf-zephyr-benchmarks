@@ -152,7 +152,7 @@ reactor Sender(
             }
         }
         if (on_time == self->n_receivers) {
-            new_measurement(logical, physical, sent); // complete aggregate: round trip on the sender's clock
+            new_measurement(logical, physical, sent, false); // complete aggregate (all replies on time): round trip on the sender's clock
         }
     =}
 
@@ -202,11 +202,12 @@ reactor Receiver(
         // (often at the same time, one microstep later).
         tag_t tag = env->scheduler->current_tag(env->scheduler);
         tag_t intended = in->super.intended_tag;
-        if (lf_tag_compare(intended, tag) != 0) new_tardy(logical, intended.time);
+        bool tardy = lf_tag_compare(intended, tag) != 0;
+        if (tardy) new_tardy(logical, intended.time);
 
         self->chunk = in->value;
         if (self->replies) lf_set(reply, in->value.sent);
-        if (!new_measurement(logical, physical, in->value.sent)) { // one-way latency
+        if (!new_measurement(logical, physical, in->value.sent, tardy)) { // one-way latency
             printf("Receiver #%d: benchmark done\n", self->bank_index);
             record_shutdown_request(env); // see lf_main.c
             env->request_shutdown(env, 0);

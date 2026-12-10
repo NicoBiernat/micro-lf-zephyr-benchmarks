@@ -114,9 +114,18 @@ def check_run(run, federates, summary):
 
     # tardy inputs of the non-special federates (late replies of a fan-in are part of its result)
     tardy = run.tardy[run.tardy.index != run.special_id]
-    if tardy.sum():
+    if run.has_tardy_flags:  # counted in the steady window, like the latencies
+        steady = run.steady_tardy()
+        steady = steady[steady.index != run.special_id]
+        outside = f"; {int(tardy.sum())} over the whole run" if tardy.sum() != steady.sum() else ""
+        if steady.sum():
+            add("tardy", WARN, f"{int(steady.sum())} tardy measurements at {int((steady > 0).sum())} federates "
+                               f"({summary['tardy_fraction']:.2%} per measurement) after the warm-up{outside}")
+        else:
+            add("tardy", OK, f"none after the warm-up{outside}")
+    elif tardy.sum():
         add("tardy", WARN, f"{int(tardy.sum())} tardy inputs at {int((tardy > 0).sum())} federates "
-                           f"({summary['tardy_fraction']:.2%} per measurement)")
+                           f"({summary['tardy_fraction']:.2%} per measurement, whole run)")
     else:
         add("tardy", OK, "none")
 

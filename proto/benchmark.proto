@@ -34,6 +34,10 @@ message Upload {
   Startup startup = 9;
   Shutdown shutdown = 10;
   Runtime runtime = 11;
+
+  // Per measurement (same number as logical): the input that produced it was tardy (since 2026-12-10; older
+  // firmware sends no flags).
+  repeated bool tardy = 12;
 }
 
 // One clock-sync round of a federate that synchronizes with a master (lf_clock_sync_round_observed).

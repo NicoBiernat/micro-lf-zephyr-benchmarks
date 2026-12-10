@@ -78,7 +78,7 @@ reactor Forwarder(bank_index: int = 0) {
     reaction(in) -> out {=
         instant_t phy = env->get_physical_time(env);
         instant_t logic = env->get_logical_time(env);
-        new_measurement(logic, phy, in->value); // latency is up to this forwarder
+        new_measurement(logic, phy, in->value, false); // latency is up to this forwarder
         lf_set(out, in->value);
     =}
 
@@ -115,7 +115,7 @@ reactor SourceAndDestination(warmup: time = 0s, period: time = 50ms) {
     reaction(in) {=
         instant_t phy = env->get_physical_time(env);
         instant_t logic = env->get_logical_time(env);
-        if (!new_measurement(logic, phy, in->value)) { // latency = round-trip time
+        if (!new_measurement(logic, phy, in->value, false)) { // latency = round-trip time
             printf("Benchmark done!\n");
             record_shutdown_request(env); // see lf_main.c
             env->request_shutdown(env, 0);

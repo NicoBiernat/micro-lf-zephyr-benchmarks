@@ -76,6 +76,8 @@ func TestDecodeInvalid(t *testing.T) {
 		{"truncated", fixtures.Marshal(fixtures.Upload(1, [3]int64{1, 2, 3}))[:20]},
 		{"fewer physical times", fixtures.Marshal(&pb.Upload{Logical: []int64{1, 2}, Physical: []int64{1},
 			Latency: []int64{1, 2}})},
+		{"fewer tardy flags than measurements", fixtures.Marshal(&pb.Upload{Logical: []int64{1, 2},
+			Physical: []int64{1, 2}, Latency: []int64{1, 2}, Tardy: []bool{true}})},
 		{"more tardiness values than tardy inputs", fixtures.Marshal(&pb.Upload{TardyTotal: 1,
 			Tardiness: []int64{1, 2}})},
 		{"more clock-sync records than rounds", fixtures.Marshal(&pb.Upload{ClockSync: []*pb.ClockSyncRound{{}}})},
@@ -100,7 +102,7 @@ func TestFirmwareEncoding(t *testing.T) {
 	}
 	m := r.Measurements
 	if buildID != 0 || len(m.Logical) != 3 || m.Logical[2] != 1_000_100_000_000 || m.Physical[2] != 1_000_100_123_458 ||
-		m.Latency[2] != 23_458 {
+		m.Latency[2] != 23_458 || len(m.Tardy) != 3 || m.Tardy[0] || !m.Tardy[1] || m.Tardy[2] {
 		t.Fatalf("build %d, measurements %+v", buildID, m)
 	}
 	if r.Tardy.Total != 5 || len(r.Tardy.Stored) != 5 || r.Tardy.Stored[4] != 4 {

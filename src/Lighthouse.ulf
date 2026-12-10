@@ -159,8 +159,9 @@ reactor Receiver(
         // Without own events, a chunk is only tardy in special cases (e.g. after the shutdown started).
         tag_t tag = env->scheduler->current_tag(env->scheduler);
         tag_t intended = in->super.intended_tag;
-        if (lf_tag_compare(intended, tag) != 0) new_tardy(logical, intended.time);
-        new_measurement(logical, physical, in->value.sent); // one-way latency (the first N_MEASUREMENTS chunks)
+        bool tardy = lf_tag_compare(intended, tag) != 0;
+        if (tardy) new_tardy(logical, intended.time);
+        new_measurement(logical, physical, in->value.sent, tardy); // one-way latency (the first N_MEASUREMENTS chunks)
 
         if (physical - logical > self->late_threshold) {
             self->late++;
