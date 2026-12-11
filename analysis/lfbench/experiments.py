@@ -289,25 +289,29 @@ def t21_findings(d, _):
 
 
 def t22_findings(d, _):
+    """Per n: the periods with and without saturation, and the smallest one that is not saturated (the T1.3 run of
+    each n is included as the unsaturated reference)."""
     out = []
-    ok = []
-    for period, g in d.groupby("period_ms"):
-        growth = _q(g, "lag_trend_us_per_s")
-        tardy = _q(g, "tardy_fraction")
-        out.append(f"P = {fmt(period)} ms: tardy {fmt(tardy)} per chunk, lag trend {fmt(growth)} µs/s, lag p99 "
-                   f"{fmt(_q(g, 'lag_p99_us'))} µs.")
-        if tardy == 0 and not (g["saturated"]).any():
-            ok.append(period)
-    out.insert(0, f"Smallest period without tardy chunks and without a growing lag: {fmt(min(ok))} ms "
-                  f"({1000 / min(ok):.0f} frames/s)." if ok else "Every period is saturated.")
+    for n, gn in d.groupby("n"):
+        ok = []
+        for period, g in gn.groupby("period_ms"):
+            tardy = _q(g, "tardy_fraction")
+            if tardy == 0 and not (g["saturated"]).any():
+                ok.append(period)
+            out.append(f"n = {fmt(n)}, P = {fmt(period)} ms: tardy {fmt(tardy)} per chunk, lag trend "
+                       f"{fmt(_q(g, 'lag_trend_us_per_s'))} µs/s, lag p99 {fmt(_q(g, 'lag_p99_us'))} µs.")
+        out.append(f"n = {fmt(n)}: smallest period without tardy chunks and without a growing lag: {fmt(min(ok))} ms "
+                   f"({1000 / min(ok):.1f} frames/s)." if ok else f"n = {fmt(n)}: every period is saturated.")
     return out
 
 
 def t23_findings(d, _):
     out = []
-    ok = d[(d["tardy_fraction"] == 0) & ~d["saturated"]]
-    out.append(f"Largest n at which every round fits into the period (no incomplete rounds, no tardy messages, no "
-               f"growing lag): {fmt(ok['n'].max())}." if len(ok) else "Every n is saturated.")
+    # Tardy pings are structural here (after 0, @maxwait(0): a ping tagged k * P arrives after the receiver's own
+    # timer at k * P has run), so only incomplete rounds and a growing lag mean saturation.
+    ok = d[(d["incomplete_round_fraction"] == 0) & ~d["saturated"]]
+    out.append(f"Largest n at which every round fits into the period (no incomplete rounds, no growing lag): "
+               f"{fmt(ok['n'].max())}." if len(ok) else "Every n is saturated.")
     for n, g in d.groupby("n"):
         out.append(f"n = {fmt(n)}: round completion time p50 {fmt(_q(g, 'metric_p50_us'))} µs, p99 "
                    f"{fmt(_q(g, 'metric_p99_us'))} µs (period {_range(g, 'period_ms', 'ms')}), incomplete rounds "
