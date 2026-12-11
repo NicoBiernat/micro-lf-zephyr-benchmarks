@@ -137,6 +137,11 @@ if (TARGET reactor-uc)
   # Largest serialized FederateMessage the apps send (payloads up to ~64 B; all apps here send <= 32 B). Every send
   # queue slot of every channel holds one; larger messages fail with an error.
   target_compile_definitions(reactor-uc PUBLIC COAP_UDP_IP_CHANNEL_MAX_MESSAGE_SIZE=96)
+  # TCP channel (reactor-uc >= 157a91f4): the same largest message as CoAP for its read and write buffer (default
+  # 1024 B each), and a 1-KB receive-thread stack (default 2 KB; 128 B of it is the guard). The dry runs measured at
+  # most 684 B of stack in the threads that include the TCP receive threads (stack_other of the runtime record).
+  # Saves ~2.9 KB per TCP peer (9.2 KB per peer before, T1.5 2026-12-11), so more federates fit with TCP.
+  target_compile_definitions(reactor-uc PUBLIC TCP_IP_CHANNEL_BUFFERSIZE=96 TCP_IP_CHANNEL_RECV_THREAD_STACK_SIZE=1024)
   # Messages per channel that are sent without waiting for the previous ACK (98 B each per channel). A lost message
   # or ACK only blocks the runtime once the queue is full. FullyConnected (120 peers) needs 1 to fit into RAM.
   # build_benchmark.sh passes the coap_send_queue of the configuration (1 for FullyConnected with >= 80 workers)

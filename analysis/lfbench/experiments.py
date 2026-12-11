@@ -382,9 +382,11 @@ EXPERIMENTS = [
                ["after_ms"], [*TARDY, ("metric_p50_us", "RTT p50 [µs]"), *LAG],
                [("after_ms", "tardy"), ("after_ms", "lag")], expected=("tardy", "shutdown"), findings=t17_findings),
     Experiment("T2.1", "TCP vs. CoAP", "RQ1, RQ2",
-               "TCP: fewer federates fit into RAM (a thread per peer); latency compared at the same n.",
-               lambda r: r.get("channel") == "tcp", ["benchmark", "n"], [*METRIC, *LAG],
-               [("n", "metric"), ("n", "lag")], compare=("T1.1", "T1.2", "T1.3"), findings=t21_findings),
+               "TCP: fewer federates fit into RAM (a thread per peer, ≤ 20 peers); latency, and for Metronome the "
+               "clock error and spread (clock sync over TCP), compared at the same n.",
+               lambda r: r.get("channel") == "tcp" and not (isinstance(r.get("native_federates"), str) and r.get("native_federates")), ["benchmark", "n"],
+               [*METRIC, ("clock_error_p99_us", "clock err p99 [µs]"), *LAG],
+               [("n", "metric"), ("n", "lag")], compare=("T1.1", "T1.2", "T1.3", "T1.6"), findings=t21_findings),
     Experiment("T2.2", "Saturation of the star: maximum frame rate", "RQ2, RQ3",
                "Below some period, chunks become tardy or the lag keeps growing.",
                # A = 0, two periods around P_min(n) per n (the T1.3 period of each n is the unsaturated reference)
@@ -417,11 +419,12 @@ EXPERIMENTS = [
                planned=(2000, 5000), compare=("T1.6",)),
     Experiment("T2.6", "Grandmaster on the server (Metronome)", "RQ1, RQ2",
                "With the conductor on the server, the hub limit of the embedded conductor (its clock-sync load) "
-               "disappears: same or smaller spread and clock error at n = 115.",
+               "disappears: same or smaller spread and clock error at n = 114.",
                lambda r: r.get("benchmark") == "Metronome" and r.get("native_federates") == "conductor", ["n"],
                [("spread_p50_us", "spread p50 [µs]"), ("spread_p99_us", "spread p99 [µs]"),
                 ("clock_error_p99_us", "clock err p99 [µs]"), *LAG],
-               planned=(115,), compare=("T1.6",)),
+               planned=(114,), compare=("T1.6",)),
+    # Lighthouse demo (Tier 3 since 2026-12-11, lamps on), tagged -e T2.7b so its frame-rate sweep is still analysed.
     Experiment("T2.7b", "Lighthouse: the server as sender", "RQ3",
                "The server sends in parallel: the latency is flat over the receivers; the maximum frame rate at "
                "n = 115 is far above the embedded sender's (≈ 0.5–0.7 fps).",
