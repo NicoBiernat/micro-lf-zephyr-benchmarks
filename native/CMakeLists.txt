@@ -30,9 +30,19 @@ lf_setup()
 # directory; lf_build_generated_code() then skips adding it. With --runtime-symlink, resolve the real path as in
 # ../CMakeLists.txt.
 include(${LF_SRC_GEN_DIR}/${FEDERATE}/Include.cmake)
+# The runtime decides from the directory's compile definitions which channels to build (e.g. NETWORK_CHANNEL_COAP:
+# the POSIX CoAP channel and libcoap). They are only set on the target by lf_build_generated_code(), after the
+# runtime is added below, so set them on the directory first.
+add_compile_definitions(${LFC_GEN_COMPILE_DEFS})
 get_filename_component(LF_RUNTIME_CMAKELISTS ${RUNTIME_PATH}/CMakeLists.txt REALPATH)
 get_filename_component(LF_RUNTIME_REALPATH ${LF_RUNTIME_CMAKELISTS} DIRECTORY)
 add_subdirectory(${LF_RUNTIME_REALPATH} reactor-uc)
+# CoAP channel on POSIX (libcoap): the transmission parameters of the boards (../src/lf_main.c, ../CMakeLists.txt), so
+# a native federate retransmits like its Zephyr peers: 100 ms ACK timeout for /message (RFC 7252 default: 2 s),
+# 500 ms for /connect and /disconnect, and the same largest message.
+target_compile_definitions(reactor-uc PUBLIC COAP_UDP_IP_CHANNEL_ACK_TIMEOUT_MS=100
+                                              COAP_UDP_IP_CHANNEL_CONNECT_ACK_TIMEOUT_MS=500
+                                              COAP_UDP_IP_CHANNEL_MAX_MESSAGE_SIZE=96)
 lf_build_generated_code(app ${LF_SRC_GEN_DIR}/${FEDERATE} ${TEMPLATE_SRC}/lf_main_posix.c)
 
 target_include_directories(app PRIVATE ${TEMPLATE_SRC})

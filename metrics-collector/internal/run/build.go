@@ -18,6 +18,9 @@ type Build struct {
 	Name string
 	ID   uint32
 	IDs  map[uint8]string // node id -> federate name
+	// NativeCoAP: a federate runs on this host with a CoAP channel. Its channel serves CoAP on UDP port 5683 of the
+	// host, so the collector must leave that port to it (see main.go).
+	NativeCoAP bool
 }
 
 // ReadBuild reads build.json of the build directory dir.
@@ -29,9 +32,11 @@ func ReadBuild(dir string) (*Build, error) {
 	var b struct {
 		Name      string `json:"name"`
 		BuildID   uint32 `json:"build_id"`
+		Channel   string `json:"channel"`
 		Federates []struct {
 			ID       uint8  `json:"id"`
 			Federate string `json:"federate"`
+			Platform string `json:"platform"`
 		} `json:"federates"`
 	}
 	if err := json.Unmarshal(data, &b); err != nil {
@@ -43,6 +48,9 @@ func ReadBuild(dir string) (*Build, error) {
 	build := &Build{Path: dir, Name: b.Name, ID: b.BuildID, IDs: map[uint8]string{}}
 	for _, f := range b.Federates {
 		build.IDs[f.ID] = f.Federate
+		if f.Platform == "native" && b.Channel == "coap" {
+			build.NativeCoAP = true
+		}
 	}
 	if err := json.Unmarshal(data, &build.Raw); err != nil {
 		return nil, err

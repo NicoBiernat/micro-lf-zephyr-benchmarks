@@ -179,7 +179,7 @@ warm-up, before the cool-down) as `tardy_steady` and `tardy_fraction`; for older
 the whole run (`tardy_window` in summary.csv says which).
 
 The transports only carry the bytes:
-- CoAP (default, `CONFIG_NET_TCP=n`): `POST /upload` to port 5683, in Block1 blocks of 512 bytes (RFC 7959).
+- CoAP (default, `CONFIG_NET_TCP=n`): `POST /upload` to port 5690 (until 2026-12-12: 5683, the LF CoAP channel's port; the collector still listens there unless a native federate uses CoAP), in Block1 blocks of 512 bytes (RFC 7959).
 - TCP (`CONFIG_NET_TCP=y`, and the native federates): `<length: varint> <message>` to port 1235.
 
 The collector answers whether it saved the upload (CoAP: 2.04 / 4.03 / 4.00, TCP: one status byte); the firmware

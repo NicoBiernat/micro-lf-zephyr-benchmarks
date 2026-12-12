@@ -186,7 +186,10 @@ void benchmark_platform_runtime_finish(RuntimeRecord *record) {
 // Continue and the last one (or the only request) with its result: 2.04 Changed (accepted), 4.03 Forbidden (firmware
 // of another build) or 4.00 Bad Request. The requests are built with Zephyr's CoAP packet API and sent on a plain
 // UDP socket (like the network channel's client; Zephyr's coap_client is not enabled).
-#define COLLECTOR_PORT 5683
+// Not 5683: that is the port of the LF CoAP channel, which a native federate on the collector's host (e.g. the
+// Metronome conductor of T2.6) serves. Until 2026-12-12 the uploads went to 5683; the collector still listens there
+// for older builds.
+#define COLLECTOR_PORT 5690
 #define UPLOAD_PATH "upload"
 #define UPLOAD_BLOCK COAP_BLOCK_512
 #define UPLOAD_BLOCK_BYTES 512

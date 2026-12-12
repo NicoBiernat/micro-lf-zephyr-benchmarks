@@ -39,9 +39,9 @@ A configuration sets values that are fixed at compile time:
 - federates on a Linux host: `native_federates=<instance>[+<instance>...]` (default `none`) builds the listed
   instances for POSIX instead of Zephyr: it adds `@platform("NATIVE")` to the instantiation and gives its interface
   the host's address (NATIVE_HOST_IP). `+` separates several instances, because a comma means one build per value
-  (`native_federates=none,sender` builds both variants). Only with `channel=tcp` (the only channel that runs on
-  POSIX), not for banks, and for now only one instance: the metrics-collector identifies a federate by the last
-  byte of its source address, so two federates on one host would get the same id.
+  (`native_federates=none,sender` builds both variants). Works with both channels (CoAP on POSIX: reactor-uc's
+  libcoap channel). Not for banks, and for now only one instance: the metrics-collector identifies a federate by the
+  last byte of its source address, so two federates on one host would get the same id.
 
 Commands:
     expand <program> [--name NAME] [--experiment EXPERIMENT] [key=value[,value...] ...]
@@ -176,8 +176,6 @@ def substitute_native(source, native, channel):
     instances = [] if native == "none" else [x for x in native.split("+") if x]
     if not instances:
         return source
-    if channel != "tcp":
-        fail(f"native_federates needs channel=tcp (the only network channel on POSIX), not {channel}")
     if len(instances) > 1:
         fail("only one native federate is supported for now: federates on one host share its address, and the "
              "metrics-collector identifies a federate by the last byte of its source address")
