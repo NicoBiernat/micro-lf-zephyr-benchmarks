@@ -86,6 +86,7 @@ class Experiment:
     compare: tuple = ()  # other experiments whose runs are included (T2.1: the CoAP runs)
     findings: Callable = None  # (runs, all runs) -> [markdown lines]
     next: Callable = None  # (runs, all runs) -> [markdown lines]: parameters of dependent experiments
+    single_points: bool = False  # figures: also draw lines with only one x value as a point (T2.6)
 
 
 METRIC = [("metric_p50_us", "p50 [µs]"), ("metric_p99_us", "p99 [µs]"), ("metric_max_us", "max [µs]")]
@@ -258,6 +259,45 @@ def t16_findings(d, _):
     return out
 
 
+def t18_findings(d, _):
+    """d: the T1.8 runs and the T1.6 runs (compare); the 1-s point is T1.6 at the n of T1.8."""
+    t18 = d[d["experiment"] == "T1.8"]
+    if t18.empty:
+        return []
+    n = t18["n"].max()
+    g = d[d["n"] == n].assign(sync_ms=lambda x: x["clock_sync_period_ms"].fillna(1000))
+    out = []
+    for sync_ms, r in g.groupby("sync_ms"):
+        out.append(f"n = {fmt(n)}, clock-sync period {fmt(sync_ms / 1000)} s: clock error bound p99 "
+                   f"{fmt(_q(r, 'clock_error_p99_us'))} µs, spread p50 {fmt(_q(r, 'spread_p50_us'))} µs / p99 "
+                   f"{fmt(_q(r, 'spread_p99_us'))} µs, lag p99 {fmt(_q(r, 'lag_p99_us'))} µs, max. CPU (main) "
+                   f"{fmt(_q(r, 'cpu_main_max_pct'))} %, converged after {fmt(_q(r, 'convergence_max_s'))} s.")
+    if g["sync_ms"].nunique() >= 2:
+        lo, hi = g.loc[g["sync_ms"].idxmin()], g.loc[g["sync_ms"].idxmax()]
+        out.append(f"{fmt(hi['sync_ms'] / 1000)} s instead of {fmt(lo['sync_ms'] / 1000)} s: max. CPU (main) "
+                   f"{fmt(lo['cpu_main_max_pct'])} → {fmt(hi['cpu_main_max_pct'])} %, clock error p99 "
+                   f"{fmt(lo['clock_error_p99_us'])} → {fmt(hi['clock_error_p99_us'])} µs.")
+    return out
+
+
+def t26_findings(d, _):
+    """d: the T2.6 runs (grandmaster on the server) and the T1.6 runs (embedded grandmaster, compare)."""
+    out = []
+    t26 = d[d["experiment"] == "T2.6"]
+    for n, r in t26.groupby("n"):
+        ref = d[(d["experiment"] == "T1.6") & (d["n"] == n)]
+        line = (f"n = {fmt(n)}, grandmaster on the server: clock error bound p99 {fmt(_q(r, 'clock_error_p99_us'))} "
+                f"µs, spread p50 {fmt(_q(r, 'spread_p50_us'))} µs / p99 {fmt(_q(r, 'spread_p99_us'))} µs, lag p99 "
+                f"{fmt(_q(r, 'lag_p99_us'))} µs")
+        if len(ref):
+            line += (f"; embedded grandmaster (T1.6): {fmt(_q(ref, 'clock_error_p99_us'))} µs, "
+                     f"{fmt(_q(ref, 'spread_p50_us'))} / {fmt(_q(ref, 'spread_p99_us'))} µs, "
+                     f"{fmt(_q(ref, 'lag_p99_us'))} µs (clock error ×"
+                     f"{_q(r, 'clock_error_p99_us') / _q(ref, 'clock_error_p99_us'):.2f})")
+        out.append(line + ".")
+    return out
+
+
 def t17_findings(d, all_runs):
     out = []
     a = _smallest_on_time(d, "after_ms")
@@ -420,15 +460,19 @@ EXPERIMENTS = [
                "clock error and a slower convergence.",
                lambda r: _is("Metronome")(r) and _num(r, "clock_sync_period_ms", 1000) != 1000,
                ["clock_sync_period_ms"],
-               [("spread_p99_us", "spread p99 [µs]"), ("clock_error_p99_us", "clock err p99 [µs]"), *LAG],
-               planned=(2000, 5000), compare=("T1.6",)),
+               [("spread_p99_us", "spread p99 [µs]"), ("clock_error_p99_us", "clock err p99 [µs]"), *LAG,
+                ("cpu_main_max_pct", "max. CPU main [%]"), ("convergence_max_s", "converged [s]")],
+               [("clock_sync_period_ms", "clock_error"), ("clock_sync_period_ms", "spread"),
+                ("clock_sync_period_ms", "cpu")],
+               planned=(2000, 5000), compare=("T1.6",), findings=t18_findings),
     Experiment("T2.6", "Grandmaster on the server (Metronome)", "RQ1, RQ2",
                "With the conductor on the server, the hub limit of the embedded conductor (its clock-sync load) "
                "disappears: same or smaller spread and clock error at n = 114.",
                lambda r: r.get("benchmark") == "Metronome" and r.get("native_federates") == "conductor", ["n"],
                [("spread_p50_us", "spread p50 [µs]"), ("spread_p99_us", "spread p99 [µs]"),
                 ("clock_error_p99_us", "clock err p99 [µs]"), *LAG],
-               planned=(114,), compare=("T1.6",)),
+               [("n", "clock_error"), ("n", "spread")], planned=(114,), compare=("T1.6",), findings=t26_findings,
+               single_points=True),
     # Lighthouse demo (Tier 3 since 2026-12-11, lamps on), tagged -e T2.7b so its frame-rate sweep is still analysed.
     Experiment("T2.7b", "Lighthouse: the server as sender", "RQ3",
                "The server sends in parallel: the latency is flat over the receivers; the maximum frame rate at "
@@ -536,7 +580,7 @@ def _figures(e, runs, figures):
                 column, label, number = next((c, lbl, f) for n, c, lbl, f in CAL if n == name)
                 written = heatmap(g, column, label.format(metric=g["metric"].iloc[0]), number, figures, file_name)
             else:
-                written = sweep_figure(g, x, name, figures, file_name)
+                written = sweep_figure(g, x, name, figures, file_name, single_points=e.single_points)
             if written:
                 links.append(f"![{file_name}](experiments/{file_name}.{figures.fmt})")
     return links

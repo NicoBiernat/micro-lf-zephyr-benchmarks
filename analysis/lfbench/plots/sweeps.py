@@ -70,14 +70,25 @@ VS_AFTER = [
 ]
 VS_AFTER_FIXED = ["channel", "n", "maxwait_ms", "sender_maxwait_ms", "period_ms", "to_all", "replies"]
 
+# Clock-sync period at a fixed n (T1.8, with the 1-s run of T1.6): accuracy vs. the load of the grandmaster
+VS_SYNC_PERIOD = [
+    ("spread", _quantiles("spread"), "spread of reactions [µs]"),
+    ("clock_error", _quantiles("clock_error"), "clock error bound [µs]"),
+    ("lag", _quantiles("lag"), "lag [µs]"),
+    ("cpu", [("cpu_main_max_pct", "", "-")], "max. CPU of the main thread [%]"),
+    ("convergence", [("convergence_max_s", "", "-")], "convergence of the last federate [s]"),
+]
+VS_SYNC_PERIOD_FIXED = ["channel", "native_federates", "n", "period_ms"]
+
 # x -> (figures, fixed parameters), for the experiment report
 SWEEPS = {"n": (VS_N, VS_N_FIXED), "period_ms": (VS_PERIOD, VS_PERIOD_FIXED),
           "sender_maxwait_ms": (VS_SENDER_MAXWAIT, VS_SENDER_MAXWAIT_FIXED), "after_ms": (VS_AFTER, VS_AFTER_FIXED),
-          "reply_after_ms": (VS_SENDER_MAXWAIT, VS_REPLY_AFTER_FIXED)}
+          "reply_after_ms": (VS_SENDER_MAXWAIT, VS_REPLY_AFTER_FIXED),
+          "clock_sync_period_ms": (VS_SYNC_PERIOD, VS_SYNC_PERIOD_FIXED)}
 
 X_LABELS = {"n": "number of federates n (without the special federate)", "period_ms": "period [ms]",
             "sender_maxwait_ms": "maxwait of the sender W_s [ms]", "after_ms": "logical delay after A [ms]",
-            "reply_after_ms": "logical delay of the replies D [ms]"}
+            "reply_after_ms": "logical delay of the replies D [ms]", "clock_sync_period_ms": "clock-sync period [ms]"}
 
 
 def plot_sweeps(summary, out):
@@ -124,20 +135,23 @@ def _line_label(fixed, key, varying):
     return ", ".join(parts)
 
 
-def sweep_figure(df, x, name, out, file_name):
-    """One figure of SWEEPS[x] by its name (e.g. x = "n", name = "metric"); True if it was written."""
+def sweep_figure(df, x, name, out, file_name, single_points=False):
+    """One figure of SWEEPS[x] by its name (e.g. x = "n", name = "metric"); True if it was written. single_points:
+    also draw combinations with only one x value, as a point (T2.6: the server grandmaster at one n)."""
     figures, fixed = SWEEPS[x]
     _, ys, ylabel = next(f for f in figures if f[0] == name)
     if any(column not in df for column, _, _ in ys):
         return False
     metric = df["metric"].iloc[0] if len(df) else ""
-    return lines(df, x, ys, ylabel.format(metric=metric), fixed, out, file_name, logx=x == "period_ms")
+    return lines(df, x, ys, ylabel.format(metric=metric), fixed, out, file_name, logx=x == "period_ms",
+                 single_points=single_points)
 
 
-def lines(df, x, ys, ylabel, fixed, out, name, logx=False):
-    """One line per combination of the fixed parameters with at least two values of x. Repeated runs (same x) are
-    drawn as dots, and the line connects their means. True if the figure was written."""
-    groups = [(k, g) for k, g in df.dropna(subset=[x]).groupby(fixed, dropna=False) if g[x].nunique() >= 2]
+def lines(df, x, ys, ylabel, fixed, out, name, logx=False, single_points=False):
+    """One line per combination of the fixed parameters with at least two values of x (single_points: at least one).
+    Repeated runs (same x) are drawn as dots, and the line connects their means. True if the figure was written."""
+    min_x = 1 if single_points else 2
+    groups = [(k, g) for k, g in df.dropna(subset=[x]).groupby(fixed, dropna=False) if g[x].nunique() >= min_x]
     varying = {f for j, f in enumerate(fixed) if len({str(k[j]) for k, _ in groups}) > 1}
     fig, ax = plt.subplots()
     plotted = False
