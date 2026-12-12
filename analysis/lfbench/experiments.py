@@ -386,7 +386,8 @@ EXPERIMENTS = [
                ["after_ms"], [*TARDY, ("metric_p50_us", "RTT p50 [µs]"), *LAG],
                [("after_ms", "tardy"), ("after_ms", "lag")], expected=("tardy", "shutdown"), findings=t17_findings),
     Experiment("T2.1", "TCP vs. CoAP", "RQ1, RQ2",
-               "TCP: fewer federates fit into RAM (a thread per peer, ≤ 20 peers); latency, and for Metronome the "
+               "TCP: fewer federates fit into RAM (a thread per peer, ≤ 25 peers with 96-B buffers and a 2-KB "
+               "receive-thread stack; 20 with the default sizes, T1.5); latency, and for Metronome the "
                "clock error and spread (clock sync over TCP), compared at the same n.",
                lambda r: r.get("channel") == "tcp" and not (isinstance(r.get("native_federates"), str) and r.get("native_federates")), ["benchmark", "n"],
                [*METRIC, ("clock_error_p99_us", "clock err p99 [µs]"), *LAG],
