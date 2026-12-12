@@ -281,6 +281,9 @@ def check_updater(updater):
 
 COMPLETE = re.compile(r"\[ID: (\d+) \|[^\]]*\] Update transfer complete")
 NO_LINC = re.compile(r"\[ID: (\d+)\] (?:error|Error)")
+# linc answered with its version: the board is reachable, even if one command attempt failed afterwards (the updater
+# retries, e.g. "connection refused" while the board is not ready yet)
+STARTED = re.compile(r"\[ID: (\d+)\] \(Version: \d+\) Starting update")
 SKIPPED = re.compile(r"\[ID: (\d+)\] \(Version \d+\) Skipping update")  # linc version != -update-only-version
 
 
@@ -299,7 +302,9 @@ def update_set(args, fw_dir, logdir, ids, attempt):
             out = p.text()
             complete = {int(m) for m in COMPLETE.findall(out)} & ids
             # no linc answer to the updater, or a linc version the updater skips: retrying does not help
-            unreachable = {int(m) for m in NO_LINC.findall(out) + SKIPPED.findall(out)} & ids - complete
+            started = {int(m) for m in STARTED.findall(out)}
+            unreachable = ({int(m) for m in NO_LINC.findall(out)} - started | {int(m) for m in SKIPPED.findall(out)}) \
+                & ids - complete
             # transferred and rebooted into the benchmark (no longer answering linc)
             pending = complete - updated
             if pending:
