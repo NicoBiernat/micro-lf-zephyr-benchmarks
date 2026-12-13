@@ -100,6 +100,19 @@ def aggregates(run):
     return run.measurements[run.measurements["id"] == run.special_id]
 
 
+def _steady_aggregates(w, agg):
+    """Aggregates of steady frames. An aggregate's tag is its frame's tag + D, so its own steady flag can admit one
+    frame more at the window's end than the frames counted (completeness > 1); match each to the latest frame at or
+    before its tag instead."""
+    steady = np.sort(w.loc[w["steady"], "logical"].unique())
+    frames = np.sort(w["logical"].unique())
+    if not len(steady) or agg.empty:
+        return 0
+    idx = np.searchsorted(frames, agg["logical"].to_numpy(), side="right") - 1
+    own = frames[idx[idx >= 0]]
+    return int(np.isin(np.unique(own), steady).sum())
+
+
 def fan_in(run):
     """Fan-in statistics (empty without replies). A frame is complete if all n replies arrived on time; every late
     reply is a tardy input of the sender. Frames are the logical times at which the receivers got a chunk (a late
@@ -112,7 +125,7 @@ def fan_in(run):
     return {
         "frames": frames,
         "complete_aggregates": len(agg),
-        "completeness": agg["steady"].sum() / steady_frames if steady_frames else np.nan,
+        "completeness": _steady_aggregates(w, agg) / steady_frames if steady_frames else np.nan,
         "late_replies": late,
         "late_reply_fraction": late / (frames * run.meta["n"]) if frames else np.nan,
         **stats_us(agg.loc[agg["steady"], "latency"], "aggregate_rtt"),

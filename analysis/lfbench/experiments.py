@@ -349,14 +349,16 @@ def t23_findings(d, _):
     out = []
     # Tardy pings are structural here (after 0, @maxwait(0): a ping tagged k * P arrives after the receiver's own
     # timer at k * P has run), so only incomplete rounds and a growing lag mean saturation.
+    d = d.assign(coap_send_queue=d.get("coap_send_queue", np.nan))
     ok = d[(d["incomplete_round_fraction"] == 0) & ~d["saturated"]]
     out.append(f"Largest n at which every round fits into the period (no incomplete rounds, no growing lag): "
                f"{fmt(ok['n'].max())}." if len(ok) else "Every n is saturated.")
-    for n, g in d.groupby("n"):
-        out.append(f"n = {fmt(n)}: round completion time p50 {fmt(_q(g, 'metric_p50_us'))} µs, p99 "
-                   f"{fmt(_q(g, 'metric_p99_us'))} µs (period {_range(g, 'period_ms', 'ms')}), incomplete rounds "
-                   f"{fmt(_q(g, 'incomplete_round_fraction'))}, tardy {fmt(_q(g, 'tardy_fraction'))} per "
-                   "measurement.")
+    for (n, p, q), g in d.groupby(["n", "period_ms", "coap_send_queue"], dropna=False):
+        out.append(f"n = {fmt(n)}, P = {fmt(p)} ms, send queue {fmt(q)}: round completion time p50 "
+                   f"{fmt(_q(g, 'metric_p50_us'))} µs, p99 {fmt(_q(g, 'metric_p99_us'))} µs "
+                   f"({fmt(_q(g, 'metric_p50_us') / 1000 / n)} ms per worker), incomplete rounds "
+                   f"{fmt(_q(g, 'incomplete_round_fraction'))}, measuring federates {fmt(_q(g, 'measuring_federates'))}"
+                   f" of {fmt(n)}, min. idle {fmt(_q(g, 'cpu_idle_min_pct'))} %.")
     return out
 
 
