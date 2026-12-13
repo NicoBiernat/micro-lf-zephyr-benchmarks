@@ -11,6 +11,9 @@
  *   shows it with the lag (physical - logical time) only, instead of one frame late as with the timer of Star.
  *   A late room is therefore only a small tear in the animation; with the late indicator, it is marked clearly.
  *
+ * The frame connection is lossy (@lossy, build key lossy=true by default): a lost chunk is not retransmitted, the
+ * room keeps its previous frame for one period.
+ *
  * Late indicator (late_indicator = true): a receiver whose chunk is shown with a lag above late_threshold shows the
  * complementary color of every window (white for dark or gray windows, see lh_complement) for late_hold.
  *
@@ -83,6 +86,11 @@ federated reactor(
         late_hold = late_hold
     )
 
+    // @lossy: a chunk is sent once (CoAP NON) and may be lost, instead of being retransmitted. A frame is only useful
+    // until the next one: a retransmission (after the ACK timeout of 100 ms) would show a chunk about three frames
+    // late and hold back the next chunks to that receiver. A lost chunk keeps the previous frame in that room for one
+    // period. Needs channel=coap; lossy=false builds the reliable connection (e.g. for channel=tcp).
+    @lossy // switch: lossy
     sender.out -> receivers.in after 30ms // config: after
 }
 
