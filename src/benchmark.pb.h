@@ -62,7 +62,7 @@ typedef struct _lfbench_Runtime {
     pb_size_t stack_used_count;
     uint32_t stack_used[9]; /* highest stack use per thread group (bytes) */
     pb_size_t coap_count;
-    uint32_t coap[10]; /* CoapUdpIpChannelTotalStats, in the order of the struct */
+    uint32_t coap[12]; /* CoapUdpIpChannelTotalStats, in the order of the struct */
     pb_size_t net_count;
     uint32_t net[7]; /* ipv4 recv/drop, udp recv/drop, tcp recv/drop, processing_error */
 } lfbench_Runtime;
@@ -103,13 +103,13 @@ extern "C" {
 #define lfbench_Startup_init_default             {0, 0, 0, 0}
 #define lfbench_Shutdown_init_default            {0, 0, 0, 0, false, lfbench_ShutdownRequest_init_default}
 #define lfbench_ShutdownRequest_init_default     {0, 0, 0}
-#define lfbench_Runtime_init_default             {0, {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0}, 0, {0, 0, 0}, 0, 0, {0, 0, 0, 0, 0, 0, 0, 0, 0}, 0, {0, 0, 0, 0, 0, 0, 0, 0, 0}, 0, {0, 0, 0, 0, 0, 0, 0, 0, 0, 0}, 0, {0, 0, 0, 0, 0, 0, 0}}
+#define lfbench_Runtime_init_default             {0, {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0}, 0, {0, 0, 0}, 0, 0, {0, 0, 0, 0, 0, 0, 0, 0, 0}, 0, {0, 0, 0, 0, 0, 0, 0, 0, 0}, 0, {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0}, 0, {0, 0, 0, 0, 0, 0, 0}}
 #define lfbench_Upload_init_zero                 {0, {{NULL}, NULL}, {{NULL}, NULL}, {{NULL}, NULL}, 0, {{NULL}, NULL}, 0, {{NULL}, NULL}, false, lfbench_Startup_init_zero, false, lfbench_Shutdown_init_zero, false, lfbench_Runtime_init_zero, {{NULL}, NULL}}
 #define lfbench_ClockSyncRound_init_zero         {0, 0, 0, 0, 0, 0, 0, 0, 0}
 #define lfbench_Startup_init_zero                {0, 0, 0, 0}
 #define lfbench_Shutdown_init_zero               {0, 0, 0, 0, false, lfbench_ShutdownRequest_init_zero}
 #define lfbench_ShutdownRequest_init_zero        {0, 0, 0}
-#define lfbench_Runtime_init_zero                {0, {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0}, 0, {0, 0, 0}, 0, 0, {0, 0, 0, 0, 0, 0, 0, 0, 0}, 0, {0, 0, 0, 0, 0, 0, 0, 0, 0}, 0, {0, 0, 0, 0, 0, 0, 0, 0, 0, 0}, 0, {0, 0, 0, 0, 0, 0, 0}}
+#define lfbench_Runtime_init_zero                {0, {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0}, 0, {0, 0, 0}, 0, 0, {0, 0, 0, 0, 0, 0, 0, 0, 0}, 0, {0, 0, 0, 0, 0, 0, 0, 0, 0}, 0, {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0}, 0, {0, 0, 0, 0, 0, 0, 0}}
 
 /* Field tags (for use in manual encoding/decoding) */
 #define lfbench_ClockSyncRound_hw_time_tag       1
@@ -242,7 +242,7 @@ extern const pb_msgdesc_t lfbench_Runtime_msg;
 /* lfbench_Upload_size depends on runtime parameters */
 #define LFBENCH_BENCHMARK_PB_H_MAX_SIZE          lfbench_Runtime_size
 #define lfbench_ClockSyncRound_size              67
-#define lfbench_Runtime_size                     371
+#define lfbench_Runtime_size                     383
 #define lfbench_ShutdownRequest_size             24
 #define lfbench_Shutdown_size                    61
 #define lfbench_Startup_size                     40

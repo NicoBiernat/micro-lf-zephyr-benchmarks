@@ -26,7 +26,7 @@ typedef struct {
 // proto/benchmark.options.
 #define RUNTIME_RECORD_EVENTS 12
 #define RUNTIME_RECORD_MILESTONES 3
-#define RUNTIME_RECORD_COAP 10
+#define RUNTIME_RECORD_COAP 12
 #define RUNTIME_RECORD_NET 7
 
 // Thread groups (Zephyr, by thread name, see benchmark_zephyr.c). The metrics-collector names the columns in this

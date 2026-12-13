@@ -23,8 +23,10 @@ DROP_EVENTS = ["fed_input_buffer_full", "fed_input_past_tag_dropped", "fed_input
 OTHER_EVENTS = ["fed_input_after_stop_tag", "clock_sync_out_of_order"]
 MILESTONES = {"connected_hw": "connected_ms", "handshake_hw": "handshake_ms", "negotiated_hw": "negotiated_ms"}
 THREAD_GROUPS = ["main", "idle", "logging", "net_rx", "net_tx", "eth", "coap_server", "coap_client", "other"]
+# sent_non_tagged / rx_non_tagged: the @lossy messages among sent_non / rx_non (runtime records of version 2). Their
+# sums over all federates differ by the number of lost @lossy messages.
 COAP_COUNTERS = ["sent_con", "sent_non", "retransmissions", "acked", "failed", "dropped", "rx_con", "rx_non", "rx_dup",
-                 "connect_failed"]
+                 "connect_failed", "sent_non_tagged", "rx_non_tagged"]
 NET_DROPS = ["ipv4_drop", "udp_drop", "tcp_drop", "processing_error"]
 
 
@@ -46,7 +48,8 @@ def runtime_table(run):
         t[f"cpu_{g}_pct"] = r[f"cycles_{g}"] / cycles * 100
         t[f"stack_{g}"] = r[f"stack_{g}"]
     for c in COAP_COUNTERS:
-        t[f"coap_{c}"] = r[f"coap_{c}"]
+        # <NA> in runtime records of version 1, which have no @lossy counters
+        t[f"coap_{c}"] = r[f"coap_{c}"] if f"coap_{c}" in r else pd.Series(pd.NA, index=r.index, dtype="Int64")
     t["net_drops"] = sum(r[f"net_{c}"] for c in NET_DROPS)
     native = [i for i in t.index if run.platforms.get(i) == "native"]
     if native:

@@ -82,10 +82,11 @@ const RuntimeCSV = "version," +
 	"cycles_main,cycles_idle,cycles_logging,cycles_net_rx,cycles_net_tx,cycles_eth,cycles_coap_server," +
 	"cycles_coap_client,cycles_other,stack_main,stack_idle,stack_logging,stack_net_rx,stack_net_tx,stack_eth," +
 	"stack_coap_server,stack_coap_client,stack_other,coap_sent_con,coap_sent_non,coap_retransmissions,coap_acked," +
-	"coap_failed,coap_dropped,coap_rx_con,coap_rx_non,coap_rx_dup,coap_connect_failed,net_ipv4_recv,net_ipv4_drop," +
+	"coap_failed,coap_dropped,coap_rx_con,coap_rx_non,coap_rx_dup,coap_connect_failed,coap_sent_non_tagged," +
+	"coap_rx_non_tagged,net_ipv4_recv,net_ipv4_drop," +
 	"net_udp_recv,net_udp_drop,net_tcp_recv,net_tcp_drop,net_processing_error\n" +
-	"1,0,1,2,3,4,5,6,7,8,9,10,11,1000,,,900,0,10,20,30,40,50,60,70,80," +
-	"0,100,200,300,400,500,600,700,800,20,21,22,23,24,25,26,27,28,29,30,31,32,33,34,35,36\n"
+	"2,0,1,2,3,4,5,6,7,8,9,10,11,1000,,,900,0,10,20,30,40,50,60,70,80," +
+	"0,100,200,300,400,500,600,700,800,20,21,22,23,24,25,26,27,28,29,30,31,30,31,32,33,34,35,36\n"
 
 /* Protobuf uploads ----------------------------------------------------------------------------------- */
 

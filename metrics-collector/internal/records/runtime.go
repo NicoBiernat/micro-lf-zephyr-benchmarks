@@ -16,14 +16,15 @@ var (
 		"coap_client", "other"}
 	// CoapUdpIpChannelTotalStats in reactor-uc's coap_udp_ip_channel.h.
 	runtimeCoapNames = [...]string{"sent_con", "sent_non", "retransmissions", "acked", "failed", "dropped", "rx_con",
-		"rx_non", "rx_dup", "connect_failed"}
+		"rx_non", "rx_dup", "connect_failed", "sent_non_tagged", "rx_non_tagged"}
 	// Zephyr network statistics.
 	runtimeNetNames = [...]string{"ipv4_recv", "ipv4_drop", "udp_recv", "udp_drop", "tcp_recv", "tcp_drop",
 		"processing_error"}
 )
 
-// runtimeVersion is the first column of <id>-runtime.csv (the layout of the record, 1 since the first one).
-const runtimeVersion = "1"
+// runtimeVersion is the first column of <id>-runtime.csv (the layout of the record): 1 since the first one, 2 since
+// coap_sent_non_tagged and coap_rx_non_tagged (@lossy messages; 0 in records of firmware without them).
+const runtimeVersion = "2"
 
 // Runtime is the runtime record of a federate (lfbench.Runtime): the counts of the
 // reactor-uc RuntimeEvents (dropped messages and events, startup milestones), the raw platform time of the startup
