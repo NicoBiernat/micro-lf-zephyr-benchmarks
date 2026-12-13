@@ -19,6 +19,12 @@
  * frame is a function of the elapsed logical time of the sender only, so the speed of an animation does not depend
  * on the period.
  *
+ * Frames from outside (animation = 5, only with the sender on a Linux host): the sender reads frames of 14 x 28 RGB
+ * pixels from a named pipe (default /tmp/lighthouse-frames, environment variable LH_FRAME_PIPE), e.g. written by a
+ * bridge that streams a model of the Lighthouse backend, and sends the latest one at every frame tag. So the frame
+ * rate stays the sender's period, whatever the rate of the bridge. Black before the first frame; the last frame
+ * stays when the bridge stops. Format and details: src/frame_pipe.h.
+ *
  * Every receiver records the one-way latency of the first N_MEASUREMENTS chunks (as in Star); the run ends at the
  * timeout (`timeout`, below the board watchdog of 900 s minus the startup).
  *
@@ -49,7 +55,7 @@ federated reactor(
     n_receivers: int = 1,
     warmup: time = 5s,
     period: time = 33ms,
-    animation: int = 0, // LH_ANIM_...: 0 cycle, 1 wave, 2 text, 3 colors, 4 bar
+    animation: int = 0, // LH_ANIM_...: 0 cycle, 1 wave, 2 text, 3 colors, 4 bar, 5 frames from a named pipe
     cycle_time: time = 20s,
     late_indicator: bool = true,
     late_threshold: time = 10ms,
@@ -88,6 +94,9 @@ reactor Sender(
     cycle_time: time = 20s,
     first_receiver_id: int = 14
 ) {
+    preamble {=
+        #include "frame_pipe.h" // frames from outside (animation = LH_ANIM_PIPE), only on a Linux host
+    =}
     physical action remote_stop // an external stop request (src/remote_stop.h)
     output[n_receivers] out: chunk_t
 
@@ -97,17 +106,26 @@ reactor Sender(
         remote_stop_register((Action *)remote_stop); // see src/remote_stop.h
         record_startup(env); // federation startup time, see lf_main.c
         printf("Lighthouse: sender startup (%d receivers, animation %d)\n", self->n_receivers, self->animation);
+        if (self->animation == LH_ANIM_PIPE) frame_pipe_start();
     =}
 
     reaction(frame) -> out {=
         instant_t sent = env->get_physical_time(env);
         int64_t t = env->get_elapsed_logical_time(env) - self->warmup; // animation time: 0 at the first frame
+        bool pipe = self->animation == LH_ANIM_PIPE;
+        static uint8_t pipe_frame[FRAME_PIPE_SIZE]; // the latest frame from the pipe (one sender per federate)
+        if (pipe) frame_pipe_latest(pipe_frame); // unchanged (black) before the first frame
         for (int i = 0; i < self->n_receivers; i++) {
             chunk_t chunk = {.sent = sent};
             int id = self->first_receiver_id + i; // controller id of receiver i
             for (int j = 0; j < lh_num_lamps(id); j++) {
-                int idx = lh_start_idx(id) + j;
-                lh_rgb_t c = lh_frame(self->animation, self->cycle_time, t, idx / LH_COLS, idx % LH_COLS);
+                int idx = lh_start_idx(id) + j; // window index, row by row from the top (as the pipe frames)
+                lh_rgb_t c;
+                if (pipe) {
+                    c = (lh_rgb_t){pipe_frame[3 * idx], pipe_frame[3 * idx + 1], pipe_frame[3 * idx + 2]};
+                } else {
+                    c = lh_frame(self->animation, self->cycle_time, t, idx / LH_COLS, idx % LH_COLS);
+                }
                 chunk.rgb[j][0] = c.r;
                 chunk.rgb[j][1] = c.g;
                 chunk.rgb[j][2] = c.b;

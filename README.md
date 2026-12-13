@@ -242,6 +242,31 @@ The analysis (`analysis/analyze.py`) groups the runs by it: `report.md` has one 
 runs, their key numbers and checks, findings, figures and the build commands of the experiments that depend on it;
 `checks.md` says per run whether its results are complete and usable. A repetition is another run of the same build.
 
+### Lighthouse: frames from outside (frame pipe)
+
+`src/Lighthouse.ulf` with `animation=5` shows frames from outside of the federation (e.g. a model of the Lighthouse
+backend) instead of its built-in animations. Only a sender on the Linux host reads them (`native_federates=sender`):
+
+```sh
+./build_benchmark.sh -e demo Lighthouse native_federates=sender channel=coap first_receiver_id=13 n_receivers=119 period=33ms after=30ms animation=5 timeout=600s logging=OFF
+```
+
+The sender opens the named pipe `/tmp/lighthouse-frames` (another path: environment variable `LH_FRAME_PIPE`, e.g.
+`LH_FRAME_PIPE=/run/lh.fifo scripts/run_benchmarks.py ...`; the native federates inherit the environment) and creates
+it if it does not exist. A bridge writes the frames into it:
+
+- **Format:** 14 × 28 pixels of 3 bytes (R, G, B), row by row from the top row (14th floor), each row left to right:
+  1176 bytes per frame, no header. Write every frame with one `write()` (atomic in a pipe), e.g.
+  `bridge > /tmp/lighthouse-frames`.
+- **Rate:** any. The sender keeps only the latest frame and sends it at every frame tag (`period`), so the facade
+  always runs at the sender's frame rate and the bridge never delays the federation.
+- **Start and stop:** the bridge can start before or after the run and can be restarted during it. The facade is black
+  until the first frame and keeps the last frame while no bridge writes.
+
+`scripts/lighthouse_test_frames.py rows|columns|ids` writes test patterns into the pipe (row order, column order, one
+color per window), e.g. to check the setup without the backend. The reader is in `src/frame_pipe_posix.c`
+(`src/frame_pipe.h`).
+
 ## Log level
 
 The log level of the micro-LF app can be changed by setting the variable `LOG_LEVEL` in [CMakeLists.txt](./CMakeLists.txt) or by modifying it on the command line:

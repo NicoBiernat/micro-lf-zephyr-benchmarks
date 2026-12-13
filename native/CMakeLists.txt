@@ -47,7 +47,7 @@ lf_build_generated_code(app ${LF_SRC_GEN_DIR}/${FEDERATE} ${TEMPLATE_SRC}/lf_mai
 
 target_include_directories(app PRIVATE ${TEMPLATE_SRC})
 target_sources(app PRIVATE ${TEMPLATE_SRC}/benchmark.c ${TEMPLATE_SRC}/benchmark_posix.c ${TEMPLATE_SRC}/benchmark.pb.c
-                           ${TEMPLATE_SRC}/remote_stop.c)
+                           ${TEMPLATE_SRC}/remote_stop.c ${TEMPLATE_SRC}/frame_pipe_posix.c)
 if (DEFINED BENCHMARK_BUILD_ID)
   set_source_files_properties(${TEMPLATE_SRC}/benchmark.c PROPERTIES
                               COMPILE_DEFINITIONS BENCHMARK_BUILD_ID=${BENCHMARK_BUILD_ID}u)

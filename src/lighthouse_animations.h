@@ -24,6 +24,7 @@
 #define LH_ANIM_COLORS 3 // one color for the whole building, a new one every LH_COLOR_STEP
 #define LH_ANIM_BAR 4    // the bar of Star: one floor down every LH_BAR_STEP
 #define LH_NUM_ANIMS 4   // animations in the cycle (1 ... LH_NUM_ANIMS)
+#define LH_ANIM_PIPE 5   // no animation: the frames come from a named pipe (frame_pipe.h), not in the cycle
 
 #define LH_FADE LH_MS(1000)        // cross-fade between two animations of the cycle
 #define LH_WAVE_CYCLE LH_MS(4000)  // the wave passes one hue cycle through a window in this time
